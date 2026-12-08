@@ -20,6 +20,7 @@ const fingerprint = createHash("sha256")
 let server: Server;
 let origin = "";
 const seen: string[] = [];
+const left: string[] = [];
 const seenHeaders: { path: string; authorization: string | undefined }[] = [];
 
 function evidence(tag = "v0.0.13"): RouterEvidence {
@@ -51,6 +52,12 @@ beforeAll(async () => {
       response.end();
       return;
     }
+    if (request.url === "/v1/waiting" || request.url === "/v1/streaming") {
+      // Open until the client leaves.
+      response.on("close", () => left.push(request.url ?? ""));
+      if (request.url === "/v1/streaming") response.writeHead(200, { "content-type": "text/event-stream" }).write("data: 1\n\n");
+      return;
+    }
     if (request.url === "/v1/chat/completions") {
       const chunks: Buffer[] = [];
       request.on("data", (chunk: Buffer) => chunks.push(chunk));
@@ -70,7 +77,9 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
+  const closed = new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
+  server.closeAllConnections();
+  await closed;
 });
 
 describe("enclave URL", () => {
@@ -155,6 +164,29 @@ describe("secure client", () => {
     } finally {
       secure.reset();
       vi.unstubAllEnvs();
+    }
+  });
+
+  it("closes a request that the caller aborts", async () => {
+    const secure = createTestClient(
+      { enclaveURL: origin, apiKey: "test-key", userCacheSecret: "cache-secret" },
+      { ca: certPem, fetchDocument: fetchThrough, verify: () => evidence() },
+    );
+    const streaming = new AbortController();
+    const waiting = new AbortController();
+    try {
+      const response = await secure.fetch(`${origin}/v1/streaming`, { signal: streaming.signal });
+      streaming.abort();
+      await vi.waitFor(() => expect(left).toEqual(["/v1/streaming"]));
+      await expect(response.text()).rejects.toMatchObject({ name: "AbortError" });
+
+      const pending = secure.fetch(`${origin}/v1/waiting`, { signal: waiting.signal });
+      await vi.waitFor(() => expect(seen).toContain("/v1/waiting"));
+      waiting.abort();
+      await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+      await vi.waitFor(() => expect(left).toEqual(["/v1/streaming", "/v1/waiting"]));
+    } finally {
+      secure.reset();
     }
   });
 
