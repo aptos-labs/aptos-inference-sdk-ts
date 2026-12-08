@@ -112,11 +112,14 @@ describe("local access", () => {
   });
 
   it("refuses a request from a web page", async () => {
-    const { call, calls } = await start(() => json({}));
+    const usage = new UsageTally();
+    const { call, calls } = await start(() => json({}), { usage });
     const reply = await call("POST", "/v1/chat/completions", HELLO, { authorization: "Bearer router-key", origin: "https://attacker.example" });
     expect(reply.status).toBe(403);
     expect(JSON.parse(reply.text)).toMatchObject({ error: { type: "invalid_request_error" } });
     expect(calls).toHaveLength(0);
+    // The request did not come from the tool, so it is not one of the tool's failures.
+    expect(usage.failed).toBe(0);
   });
 
   it("answers the health probes without a credential", async () => {
@@ -282,11 +285,14 @@ describe("POST /v1/messages", () => {
   });
 
   it("has no token counting route", async () => {
-    const { call, calls } = await start(() => json({}));
+    const usage = new UsageTally();
+    const { call, calls } = await start(() => json({}), { usage });
     const reply = await call("POST", "/v1/messages/count_tokens", HELLO);
     expect(reply.status).toBe(404);
     expect(JSON.parse(reply.text)).toMatchObject({ type: "error", error: { type: "not_found_error" } });
     expect(calls).toHaveLength(0);
+    // Claude Code estimates the count itself after the 404: the request did not fail.
+    expect(usage.failed).toBe(0);
   });
 
   it("stops the router request when the caller leaves", async () => {

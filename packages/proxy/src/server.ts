@@ -100,7 +100,9 @@ async function handle(req: IncomingMessage, res: ServerResponse, options: ProxyO
   } catch (error) {
     const status = error instanceof RequestError ? error.status : 502;
     if (status === 401 && options.usage !== undefined) options.usage.refused += 1;
-    else if (!controller.signal.aborted) note.failure = `${status}: ${failureText(error)}`;
+    // Not failures of the tool's requests: a 404 answers an optional route such as count_tokens,
+    // and a 403 refuses a request that did not come from a local tool.
+    else if (status !== 403 && status !== 404 && !controller.signal.aborted) note.failure = `${status}: ${failureText(error)}`;
     if (controller.signal.aborted || res.headersSent) res.end();
     else sendError(res, family, status, failureText(error));
   }
