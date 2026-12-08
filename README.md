@@ -20,6 +20,8 @@ Set `APTOS_INFERENCE_API_KEY`. Node.js 22 or newer. The client does not run in b
 
 The usage guide that npm publishes is [`packages/sdk/README.md`](packages/sdk/README.md). It covers options, verification, the AI SDK helper, the routes the router serves, and the errors a caller handles.
 
+`@aptos-labs/inference-proxy` runs Claude Code, Codex and other coding tools on the router through a local proxy that verifies the router first. Its commands are documented in [`packages/proxy/README.md`](packages/proxy/README.md).
+
 `@aptos-labs/inference-verifier` is the offline check the client uses. Its entry point is documented in [`packages/verifier/README.md`](packages/verifier/README.md). [`docs/router-support.md`](docs/router-support.md) is the route list.
 
 ## Acknowledgements

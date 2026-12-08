@@ -28,7 +28,7 @@ All three must pass before opening a pull request.
 
 ## Changesets
 
-This repo uses [Changesets](https://github.com/changesets/changesets) to version and publish `@aptos-labs/inference-sdk` and `@aptos-labs/inference-verifier`.
+This repo uses [Changesets](https://github.com/changesets/changesets) to version and publish `@aptos-labs/inference-sdk`, `@aptos-labs/inference-verifier` and `@aptos-labs/inference-proxy`.
 
 Add a changeset for any change that affects a published package:
 
@@ -53,7 +53,7 @@ Releases are automated by [`release.yml`](.github/workflows/release.yml) on ever
 1. While changesets are pending, `changesets/action` opens or updates a **chore: version packages** PR. It runs `pnpm run version-packages`, which applies the changesets (bumps versions, writes each package's `CHANGELOG.md`, deletes the consumed changesets) and refreshes `pnpm-lock.yaml`.
 2. Merging that PR publishes every package whose version is not yet on npm (`pnpm run release` = build + `changeset publish`), pushes a `<name>@<version>` git tag per package, and creates a GitHub Release from the changelog entry.
 
-npm authentication uses [trusted publishing](https://docs.npmjs.com/trusted-publishers) (OIDC, `id-token: write`), so no npm token is stored. The release job requires provenance: `publishConfig.provenance` is set on both packages, and the workflow sets `NPM_CONFIG_PROVENANCE` and `npm_config_provenance`. `publish` fails if npm cannot attach the attestation, which it only does for a public package published from this public repository. Both packages are configured with this repository and the `release.yml` workflow as their trusted publisher (`npm trust list <package>` shows it). A new package has to exist on npm before it can be trusted: build first (`files` whitelists `dist`), check the tarballs, publish any dependency before its dependents, then add the trust with npm ≥ 11.15:
+npm authentication uses [trusted publishing](https://docs.npmjs.com/trusted-publishers) (OIDC, `id-token: write`), so no npm token is stored. The release job requires provenance: `publishConfig.provenance` is set on every package, and the workflow sets `NPM_CONFIG_PROVENANCE` and `npm_config_provenance`. `publish` fails if npm cannot attach the attestation, which it only does for a public package published from this public repository. Each package is configured with this repository and the `release.yml` workflow as its trusted publisher (`npm trust list <package>` shows it). A new package has to exist on npm before it can be trusted: build first (`files` whitelists `dist`), check the tarballs, publish any dependency before its dependents, then add the trust with npm ≥ 11.15:
 
 ```bash
 pnpm build
