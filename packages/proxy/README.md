@@ -137,11 +137,11 @@ Claude Code:
 - Auto mode works, but the router's model makes its safety decisions. Claude Code sends the check for an action to the session's model, through the proxy. Claude Code designs this check for Claude models. Pass `--permission-mode default` to approve each action yourself.
 - Claude Code can offer to teach auto mode about your environment. This setup reads your recent Claude Code sessions, and optionally your shell history and other repositories. It was not tested through the proxy, so it is not known where Claude Code sends that data, and earlier sessions can hold confidential work. Press Esc to skip it.
 - `POST /v1/messages/count_tokens` is not served. Claude Code estimates token counts itself.
-- Tool search is off. All tool definitions go to the model in each request.
+- Tool search is off. All tool definitions go to the model in each request. MCP servers with many tools make every request larger: in one test, the MCP servers of a user added about 51,000 input tokens per request. Pass `--strict-mcp-config` to start Claude Code without them.
 - Server tools such as web search are refused with a 400 error. Client tools, MCP tools included, work.
 - The model gets a short note in place of a PDF or another binary document, also in a tool result. The note asks it to extract the text with a tool. A document with a text source is sent as text. Images are sent to the model.
 - `cache_control` markers have no effect. The router caches prompt prefixes without them, and the reply reports cached tokens as `cache_read_input_tokens`.
-- Claude Code does not know the context window of the router's models. Run `/compact` if the router reports that a prompt is too long.
+- Claude Code does not know the context window of the router's models and assumes 1M tokens. When a prompt is longer than the model's window, the router answers with a context length error. Claude Code recognizes that error, compacts the conversation through the proxy and continues. `/compact` also works.
 - Thinking blocks carry an empty signature. Claude Code returns them unchanged, and the proxy sends their text back to the model as reasoning.
 
 Codex:
@@ -158,7 +158,7 @@ Models:
 
 Other tools: `launch` supports Claude Code and Codex. A tool that takes an OpenAI-compatible or Anthropic-compatible base URL can use `serve`.
 
-The translation was tested end to end with Claude Code 2.1.331 and Codex 0.166.0: streaming, tool calls, reasoning, token counts, auto mode and resume.
+The translation was tested end to end with Claude Code 2.1.331 and Codex 0.166.0 on macOS and Linux: streaming, tool calls, reasoning, images, token counts, auto mode, resume, compaction and replies cut off by the output token limit.
 
 ## Use from code
 
