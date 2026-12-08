@@ -158,7 +158,7 @@ Models:
 
 Other tools: `launch` supports Claude Code and Codex. A tool that takes an OpenAI-compatible or Anthropic-compatible base URL can use `serve`.
 
-The translation was tested end to end with Claude Code 2.1.331 and Codex 0.166.0 on macOS and Linux: streaming, tool calls, reasoning, images, token counts, auto mode, resume, compaction and replies cut off by the output token limit.
+The translation was tested end to end on macOS with Claude Code 2.1.331 and Codex 0.166.0: streaming, tool calls, reasoning, images, token counts, auto mode, resume, compaction and replies cut off by the output token limit. On Linux, both tools ran a task with a tool call.
 
 ## Use from code
 
