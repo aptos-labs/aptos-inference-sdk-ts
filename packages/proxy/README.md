@@ -56,6 +56,8 @@ Use `--api-key-file <path>` to read the key from a file in place of the environm
 
 `launch` adds `--model` unless you pass one, and `--session-id` for a new session. It refuses a `--settings` argument of your own, because the session uses that flag. Put your settings in a settings file of Claude Code. It also refuses `--bg`: a background session continues after `launch` stops the proxy.
 
+If one of your settings files sets `apiKeyHelper`, Claude Code warns at start that both `ANTHROPIC_AUTH_TOKEN` and `apiKeyHelper` are set. Claude Code 2.1.331 still sends the session token, so the warning needs no action. If the proxy refuses requests, `launch` says so when Claude Code exits.
+
 ### Codex
 
 `launch codex` passes a model provider with `-c` overrides, which take precedence over `config.toml`. The provider uses the Responses API at the proxy and reads the session token from `APTOS_INFERENCE_PROXY_TOKEN`.
@@ -133,6 +135,7 @@ Claude Code and Codex are made for their vendors' models. These limits apply wit
 Claude Code:
 
 - Auto mode works, but the router's model makes its safety decisions. Claude Code sends the check for an action to the session's model, through the proxy. Claude Code designs this check for Claude models. Pass `--permission-mode default` to approve each action yourself.
+- Claude Code can offer to teach auto mode about your environment. This setup reads your recent Claude Code sessions, and optionally your shell history and other repositories. It was not tested through the proxy, so it is not known where Claude Code sends that data, and earlier sessions can hold confidential work. Press Esc to skip it.
 - `POST /v1/messages/count_tokens` is not served. Claude Code estimates token counts itself.
 - Tool search is off. All tool definitions go to the model in each request.
 - Server tools such as web search are refused with a 400 error. Client tools, MCP tools included, work.
