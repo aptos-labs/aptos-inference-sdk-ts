@@ -6,7 +6,7 @@
 2. Translates the tool's API to the router's chat completions API. Claude Code speaks the Anthropic Messages API. Codex speaks the OpenAI Responses API. The router serves neither, so the translation runs locally.
 3. Sends each request on a connection pinned to the attested router key.
 
-Your prompts and code go from the tool to the proxy on the loopback interface, and from the proxy to the attested router. No other service takes part in a model request.
+Your prompts and code go from the tool to the proxy on the loopback interface, and from the proxy to the attested router. No other service takes part in a model request unless you pass `--relay-url`. A relay gets the encrypted requests, and it sees your router API key.
 
 The package requires Node.js 22 or later. It has no dependency other than `@aptos-labs/inference-sdk`.
 
@@ -34,7 +34,7 @@ aptos-inference-proxy launch claude --model glm-5.3 -- -p "Explain this reposito
 2. It asks the router for its models. `--model` is optional when the router serves one model.
 3. It starts the proxy on a free loopback port.
 4. It starts the tool with a configuration that points to the proxy.
-5. When the tool exits, it stops the proxy. It prints the token counts per model and the command that resumes the session through the proxy. If requests failed, it prints how many and the last error.
+5. When the tool exits, it stops the proxy. It prints the token counts per model and the command that resumes the session through the proxy. If requests failed, it prints how many, with the status and the error code of the last one. It does not print the error text of the router, which can quote a prompt.
 
 The tool does not get the router API key. `launch` makes a random token for the session, and the proxy accepts only that token. The key stays in the proxy process. `launch` also removes `APTOS_INFERENCE_API_KEY`, `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` from the tool's environment, so the commands the tool runs do not see them. It removes `CLAUDE_CODE_ENTRYPOINT` and `CLAUDE_CODE_SDK_HAS_HOST_AUTH_REFRESH` too. A Claude host, such as the Claude desktop app, sets them for the sessions it starts. With them, Claude Code sends the host's credential in place of the session token.
 
@@ -53,6 +53,7 @@ Use `--api-key-file <path>` to read the key from a file in place of the environm
 | `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` | `1` | Stops telemetry, error reports and update checks. |
 | `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS` | `1` | Stops request fields that only Anthropic's API accepts, tool search included. |
 | `CLAUDE_CODE_ATTRIBUTION_HEADER` | `0` | Removes a system prompt block that is meant for Anthropic's API. |
+| `NO_PROXY`, `no_proxy` | Your entries, `127.0.0.1` and `localhost` | Keeps the requests to the proxy away from an HTTP proxy of yours. Your entries come from the environment: this value replaces one from a settings file. |
 
 `launch` adds `--model` unless you pass one, and `--session-id` for a new session. It refuses a `--settings` argument of your own, because the session uses that flag. Put your settings in a settings file of Claude Code. It also refuses `--bg`: a background session continues after `launch` stops the proxy.
 
@@ -60,7 +61,7 @@ If one of your settings files sets `apiKeyHelper`, Claude Code warns at start th
 
 ### Codex
 
-`launch codex` passes a model provider with `-c` overrides, which take precedence over `config.toml`. The provider uses the Responses API at the proxy and reads the session token from `APTOS_INFERENCE_PROXY_TOKEN`.
+`launch codex` passes a model provider with `-c` overrides, which take precedence over `config.toml`. The provider uses the Responses API at the proxy and reads the session token from `APTOS_INFERENCE_PROXY_TOKEN`. `launch` also adds `127.0.0.1` and `localhost` to `NO_PROXY` and `no_proxy`, so that an HTTP proxy of yours does not get the requests to the proxy.
 
 ### Resume a session
 
@@ -88,6 +89,8 @@ aptos-inference-proxy serve --port 3301
 
 `serve` does not hold a key. Each request must carry the router API key as a bearer token or in `x-api-key`, and the proxy sends that key to the router. Chat completions, completions and the model list go to the router unchanged.
 
+If you use an HTTP proxy, add `127.0.0.1` to the `NO_PROXY` variable of the tool. Without that entry, the tool can send your prompts and the key to the HTTP proxy in clear text.
+
 `--default-model <id>` selects the model for requests that name a Claude model. Tools that speak the Anthropic format send such names for background requests.
 
 ## Verify the router
@@ -111,7 +114,7 @@ aptos-inference-proxy verify
 | `--config-repo <repo[@tag]>` | all | Repository whose signed releases the proxy trusts. |
 | `--release-digest <sha256>` | all | Accept only this release digest. Repeat the option for several digests. |
 | `--transport <tls\|ehbp>` | all | `tls` pins the attested certificate key. `ehbp` encrypts request and response bodies to the attested HPKE key. |
-| `--relay-url <url>` | all | Origin that receives `ehbp` requests. |
+| `--relay-url <url>` | all | Origin that receives `ehbp` requests. This relay sees the router API key, the request sizes and the usage line. The prompt and the reply stay encrypted. |
 
 The connection options have the same meaning as the options of `SecureClient` in `@aptos-labs/inference-sdk`. Pass `--release-digest` if you pin router releases: the proxy then refuses a router that runs a different release.
 
@@ -138,7 +141,7 @@ Claude Code:
 - Claude Code can offer to teach auto mode about your environment. This setup reads your recent Claude Code sessions, and optionally your shell history and other repositories. It was not tested through the proxy, so it is not known where Claude Code sends that data, and earlier sessions can hold confidential work. Press Esc to skip it.
 - `POST /v1/messages/count_tokens` is not served. Claude Code estimates token counts itself.
 - Tool search is off. All tool definitions go to the model in each request. MCP servers with many tools make every request larger: in one test, the MCP servers of a user added about 51,000 input tokens per request. Pass `--strict-mcp-config` to start Claude Code without them.
-- Server tools such as web search are refused with a 400 error. Client tools, MCP tools included, work.
+- Tools that carry an `input_schema` work, MCP tools included. The proxy refuses the tools that Anthropic defines, such as web search and the text editor, with a 400 error.
 - The model gets a short note in place of a PDF or another binary document, also in a tool result. The note asks it to extract the text with a tool. A document with a text source is sent as text. Images are sent to the model.
 - `cache_control` markers have no effect. The router caches prompt prefixes without them, and the reply reports cached tokens as `cache_read_input_tokens`.
 - Claude Code does not know the context window of the router's models and assumes 1M tokens. When a prompt is longer than the model's window, the router answers with a context length error. Claude Code recognizes that error, compacts the conversation through the proxy and continues. `/compact` also works.

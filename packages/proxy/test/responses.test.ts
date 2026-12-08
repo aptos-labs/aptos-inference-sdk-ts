@@ -200,9 +200,11 @@ describe("ResponseBuilder", () => {
       "response.created",
       "response.in_progress",
       "response.output_item.added 0",
+      "response.content_part.added 0",
       "response.reasoning_text.delta 0",
       "response.reasoning_text.delta 0",
       "response.reasoning_text.done 0",
+      "response.content_part.done 0",
       "response.output_item.done 0",
       "response.output_item.added 1",
       "response.content_part.added 1",
@@ -212,10 +214,12 @@ describe("ResponseBuilder", () => {
       "response.output_item.done 1",
       "response.output_item.added 2",
       "response.function_call_arguments.delta 2",
+      "response.output_item.added 3",
       "response.function_call_arguments.delta 2",
       "response.function_call_arguments.done 2",
       "response.output_item.done 2",
-      "response.output_item.added 3",
+      "response.custom_tool_call_input.delta 3",
+      "response.custom_tool_call_input.done 3",
       "response.output_item.done 3",
       "response.completed",
     ]);
@@ -252,7 +256,46 @@ describe("ResponseBuilder", () => {
     builder.push({ content: "partial", finishReason: "length" });
     const events = builder.finish();
     expect(events.at(-1)?.event).toBe("response.incomplete");
-    expect(builder.result()).toMatchObject({ status: "incomplete", incomplete_details: { reason: "max_output_tokens" } });
+    expect(builder.result()).toMatchObject({
+      status: "incomplete",
+      incomplete_details: { reason: "max_output_tokens" },
+      output: [{ type: "message", status: "incomplete" }],
+    });
+  });
+
+  it("marks the calls of a reply cut by the token limit as incomplete", () => {
+    const builder = new ResponseBuilder("m", context());
+    builder.push({ content: "I will edit." });
+    builder.push({ toolCalls: [{ index: 0, id: "a", name: "exec_command", arguments: '{"cmd":"ec' }] });
+    builder.push({ toolCalls: [{ index: 1, id: "b", name: "apply_patch", arguments: '{"input":"*** Be' }], finishReason: "length" });
+    const done = builder.finish().filter((event) => event.event === "response.output_item.done");
+    const calls = [
+      { type: "function_call", call_id: "a", status: "incomplete" },
+      { type: "custom_tool_call", call_id: "b", status: "incomplete" },
+    ];
+    // A client must not run these calls. It learns that before the response ends.
+    expect(done.map((event) => event.data.item)).toMatchObject(calls);
+    // The message was finished when the first call began.
+    expect(builder.result().output).toMatchObject([{ type: "message", status: "completed" }, ...calls]);
+  });
+
+  it("numbers the output items in the order it announces them", () => {
+    const builder = new ResponseBuilder("m", context());
+    const events = [
+      ...builder.push({ toolCalls: [{ index: 0, id: "a", arguments: "{" }] }),
+      ...builder.push({ toolCalls: [{ index: 1, id: "b", name: "apply_patch" }] }),
+      ...builder.push({ toolCalls: [{ index: 2, id: "c", name: "exec_command" }] }),
+      ...builder.push({ toolCalls: [{ index: 0, arguments: "}" }], finishReason: "tool_calls" }),
+      ...builder.finish(),
+    ];
+    const added = events.filter((event) => event.event === "response.output_item.added");
+    // The router never named the first call, so the builder announces it last.
+    expect(added.map((event) => [event.data.output_index, (event.data.item as { call_id: string }).call_id])).toEqual([
+      [0, "b"],
+      [1, "c"],
+      [2, "a"],
+    ]);
+    expect(builder.result().output).toMatchObject([{ call_id: "b" }, { call_id: "c" }, { call_id: "a", name: "", arguments: "{}" }]);
   });
 
   it("passes a tool name the request did not define as a function call", () => {

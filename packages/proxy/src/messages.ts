@@ -71,6 +71,7 @@ function imagePart(block: JsonObject): ChatContentPart {
 function documentText(block: JsonObject): string {
   const source = isObject(block.source) ? block.source : {};
   if (source.type === "text" && typeof source.data === "string") return source.data;
+  if (source.type === "content" && typeof source.content === "string") return source.content;
   if (source.type === "content" && Array.isArray(source.content)) {
     const texts = source.content.flatMap((part) => (isObject(part) && part.type === "text" && typeof part.text === "string" ? [part.text] : []));
     if (texts.length > 0) return texts.join("\n\n");
@@ -152,7 +153,7 @@ function chatTools(tools: unknown): ChatTool[] {
     if (!isObject(tool)) throw new RequestError(400, "each tool must be an object");
     if (tool.defer_loading === true) throw toolSearchError();
     if (typeof tool.type === "string" && tool.type !== "custom") {
-      throw new RequestError(400, `server tool ${JSON.stringify(tool.type)} is not supported by this endpoint`);
+      throw new RequestError(400, `tool type ${JSON.stringify(tool.type)} is not supported by this endpoint: only tools with an input_schema are`);
     }
     if (typeof tool.name !== "string" || tool.name === "") throw new RequestError(400, "each tool needs a name");
     const fn: ChatTool["function"] = { name: tool.name };
@@ -235,11 +236,19 @@ function messageUsage(usage: ChatUsage): JsonObject {
   };
 }
 
-function stopReason(finishReason: string | undefined, calledTools: boolean): string {
+/** How a reply ended. `stops` holds the stop sequences of the request. */
+function stopFields(
+  reply: Pick<ChatCompletion, "finishReason" | "stopString">,
+  calledTools: boolean,
+  stops: readonly string[],
+): { stop_reason: string; stop_sequence: string | null } {
   // A reply cut off inside a tool call has incomplete input: the tool must not run.
-  if (finishReason === "length") return "max_tokens";
+  if (reply.finishReason === "length") return { stop_reason: "max_tokens", stop_sequence: null };
   // The router ends a forced tool call with "stop", so the calls decide.
-  return calledTools ? "tool_use" : "end_turn";
+  if (calledTools) return { stop_reason: "tool_use", stop_sequence: null };
+  // A model can also end at a stop string of its own.
+  const sequence = stops.find((stop) => stop === reply.stopString);
+  return sequence === undefined ? { stop_reason: "end_turn", stop_sequence: null } : { stop_reason: "stop_sequence", stop_sequence: sequence };
 }
 
 function toolInput(args: string): JsonObject {
@@ -254,7 +263,7 @@ function toolInput(args: string): JsonObject {
 }
 
 /** Builds the Anthropic message for a non-streamed chat completion. */
-export function chatToMessage(completion: ChatCompletion, model: string): JsonObject {
+export function chatToMessage(completion: ChatCompletion, model: string, stops: readonly string[] = []): JsonObject {
   const content: JsonObject[] = [];
   if (completion.reasoning !== "") content.push({ type: "thinking", thinking: completion.reasoning, signature: "" });
   if (completion.content !== "") content.push({ type: "text", text: completion.content });
@@ -267,8 +276,7 @@ export function chatToMessage(completion: ChatCompletion, model: string): JsonOb
     role: "assistant",
     model,
     content,
-    stop_reason: stopReason(completion.finishReason, completion.toolCalls.length > 0),
-    stop_sequence: null,
+    ...stopFields(completion, completion.toolCalls.length > 0, stops),
     usage: messageUsage(completion.usage),
   };
 }
@@ -282,9 +290,13 @@ export class MessageStream {
   private index = -1;
   private readonly tools = new Set<number>();
   private finishReason: string | undefined;
+  private stopString: string | undefined;
   private totals: ChatUsage = NO_USAGE;
 
-  constructor(private readonly model: string) {}
+  constructor(
+    private readonly model: string,
+    private readonly stops: readonly string[] = [],
+  ) {}
 
   /** True after the router sent a finish reason. */
   get complete(): boolean {
@@ -313,6 +325,7 @@ export class MessageStream {
     const events: SseEvent[] = [];
     if (delta.usage !== undefined) this.totals = delta.usage;
     if (delta.finishReason !== undefined) this.finishReason = delta.finishReason;
+    if (delta.stopString !== undefined) this.stopString = delta.stopString;
     if (delta.reasoning !== undefined) {
       this.begin({ kind: "thinking" }, { type: "thinking", thinking: "", signature: "" }, events);
       events.push(this.delta({ type: "thinking_delta", thinking: delta.reasoning }));
@@ -341,7 +354,7 @@ export class MessageStream {
       event: "message_delta",
       data: {
         type: "message_delta",
-        delta: { stop_reason: stopReason(this.finishReason, this.tools.size > 0), stop_sequence: null },
+        delta: stopFields({ finishReason: this.finishReason, stopString: this.stopString }, this.tools.size > 0, this.stops),
         usage: messageUsage(this.totals),
       },
     });

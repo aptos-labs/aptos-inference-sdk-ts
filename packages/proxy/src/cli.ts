@@ -109,7 +109,7 @@ async function serve(values: Values): Promise<number> {
   const port = Number(values.port ?? "3301");
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new CliError("--port must be a number from 0 to 65535");
   const { client } = await connect(clientOptions(values));
-  const options: ProxyOptions = { upstream: client };
+  const options: ProxyOptions = { upstream: client, warn: (line) => console.error(line) };
   if (values["default-model"] !== undefined) options.defaultModel = values["default-model"];
   if (values.quiet !== true) options.log = (line) => console.error(line);
   const proxy = await listen(options, port);
@@ -128,6 +128,8 @@ function readApiKey(values: Values): string {
   const path = values["api-key-file"];
   const key = (path === undefined ? (process.env.APTOS_INFERENCE_API_KEY ?? "") : readFileSync(path, "utf8")).trim();
   if (key === "") throw new CliError("no router API key: set APTOS_INFERENCE_API_KEY or pass --api-key-file");
+  // fetch refuses such a key with an error that prints it.
+  if (!/^[\x21-\x7e]+$/.test(key)) throw new CliError("the router API key has a character that a key cannot have, such as a space or a line break");
   return key;
 }
 
@@ -154,9 +156,11 @@ function run(plan: LaunchPlan): Promise<number> {
     const stop = (): void => void child.kill("SIGTERM");
     process.on("SIGINT", ignore);
     process.on("SIGTERM", stop);
+    process.on("SIGHUP", stop);
     const settle = (): void => {
       process.off("SIGINT", ignore);
       process.off("SIGTERM", stop);
+      process.off("SIGHUP", stop);
     };
     child.once("error", (error: NodeJS.ErrnoException) => {
       settle();
@@ -192,11 +196,12 @@ async function launch(values: Values, tool: string | undefined, args: string[]):
   const token = randomBytes(32).toString("base64url");
   const usage = new UsageTally();
   const proxy = await listen({ upstream: client, session: { token, apiKey }, defaultModel: model, usage }, 0);
-  // mkdtemp makes the directory with mode 0700: the files in it hold the session token.
-  const directory = mkdtempSync(join(tmpdir(), "aptos-inference-proxy-"));
+  let directory: string | undefined;
   let plan: LaunchPlan;
   let code: number;
   try {
+    // mkdtemp makes the directory with mode 0700: the files in it hold the session token.
+    directory = mkdtempSync(join(tmpdir(), "aptos-inference-proxy-"));
     plan = planLaunch(tool as Tool, { origin: proxy.origin, token, model, args, env: process.env, directory });
     for (const file of plan.files) writeFileSync(file.path, file.content, { mode: 0o600 });
     console.error(`starting ${plan.command} on ${model} through ${proxy.origin}`);
@@ -204,11 +209,11 @@ async function launch(values: Values, tool: string | undefined, args: string[]):
   } finally {
     proxy.close();
     client.reset();
-    rmSync(directory, { recursive: true, force: true });
+    if (directory !== undefined) rmSync(directory, { recursive: true, force: true });
   }
   const { command } = plan;
   for (const line of usage.summary()) console.error(line);
-  if (plan.resume !== undefined && usage.requests > 0) {
+  if (plan.resume !== undefined && usage.requests + usage.failed > 0) {
     // The tool prints its own resume command. That command does not use the proxy.
     console.error(`to resume this session through the proxy, run: ${resumeCommand(values, tool as Tool, model, plan.resume)}`);
     console.error(`do not resume it with ${command} alone: ${command} then uses your own ${command} configuration, which can send the conversation to another provider`);

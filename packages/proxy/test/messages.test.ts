@@ -6,7 +6,7 @@ import { anthropicError, chatToMessage, MessageStream, messagesToChat } from "..
 const usage = { promptTokens: 100, cachedTokens: 60, completionTokens: 7, reasoningTokens: 3 };
 
 function completion(fields: Partial<ChatCompletion>): ChatCompletion {
-  return { reasoning: "", content: "", toolCalls: [], finishReason: "stop", usage, ...fields };
+  return { reasoning: "", content: "", toolCalls: [], finishReason: "stop", stopString: undefined, usage, ...fields };
 }
 
 function refusal(body: unknown): RequestError {
@@ -159,6 +159,8 @@ describe("messagesToChat", () => {
           content: [
             { type: "tool_result", tool_use_id: "t", content: [{ type: "text", text: "PDF file read" }, { type: "document", source: pdf }] },
             { type: "document", title: "notes", source: { type: "text", media_type: "text/plain", data: "Plain notes." } },
+            { type: "document", source: { type: "content", content: "String notes." } },
+            { type: "document", source: { type: "content", content: [{ type: "text", text: "Block notes." }] } },
           ],
         },
       ],
@@ -168,7 +170,7 @@ describe("messagesToChat", () => {
       tool_call_id: "t",
       content: "PDF file read\n[Document (application/pdf, 3 KiB) not sent: this model reads text and images only. Extract the text with a tool to read it.]",
     });
-    expect(chat.messages[2]).toEqual({ role: "user", content: "Plain notes." });
+    expect(chat.messages[2]).toEqual({ role: "user", content: "Plain notes.\n\nString notes.\n\nBlock notes." });
     expect(JSON.stringify(chat)).not.toContain("AAAA");
   });
 
@@ -187,6 +189,10 @@ describe("messagesToChat", () => {
   it("refuses what the router cannot serve", () => {
     const messages = [{ role: "user", content: "hi" }];
     expect(refusal({ model: "m", messages, tools: [{ type: "web_search_20250305", name: "web_search" }] }).message).toContain("web_search_20250305");
+    // This tool runs on the caller's side, so the refusal must not call it a server tool.
+    const editor = refusal({ model: "m", messages, tools: [{ type: "text_editor_20250728", name: "str_replace_based_edit_tool" }] });
+    expect(editor.message).toMatch(/"text_editor_20250728".*input_schema/);
+    expect(editor.message).not.toContain("server tool");
     expect(refusal({ model: "m", messages: [{ role: "user", content: [{ type: "search_result", content: [] }] }] }).message).toContain("search_result");
     expect(refusal({ messages }).message).toContain("model");
     expect(refusal({ model: "m", messages: [{ role: "tool", content: "x" }] }).status).toBe(400);
@@ -214,6 +220,18 @@ describe("chatToMessage", () => {
       stop_sequence: null,
       usage: { input_tokens: 40, cache_read_input_tokens: 60, cache_creation_input_tokens: 0, output_tokens: 7 },
     });
+  });
+
+  it("names a stop sequence of the request that ended the reply", () => {
+    const stop = (fields: Partial<ChatCompletion>) => {
+      const { stop_reason, stop_sequence } = chatToMessage(completion({ content: "x", ...fields }), "m", ["END"]);
+      return [stop_reason, stop_sequence];
+    };
+    expect(stop({ stopString: "END" })).toEqual(["stop_sequence", "END"]);
+    // A model host can have stop strings of its own.
+    expect(stop({ stopString: "<|end|>" })).toEqual(["end_turn", null]);
+    expect(stop({})).toEqual(["end_turn", null]);
+    expect(stop({ stopString: "END", toolCalls: [{ id: "c", name: "Read", arguments: "{}" }] })).toEqual(["tool_use", null]);
   });
 
   it("maps the stop reason and keeps arguments that are not JSON", () => {
@@ -284,6 +302,14 @@ describe("MessageStream", () => {
     stream.push({ toolCalls: [{ index: 0, id: "c", name: "Write", arguments: '{"content":"ab' }] });
     stream.push({ finishReason: "length" });
     expect(stream.finish().at(-2)?.data).toMatchObject({ delta: { stop_reason: "max_tokens" } });
+  });
+
+  it("names a stop sequence of the request that ended the stream", () => {
+    const stream = new MessageStream("m", ["END"]);
+    stream.push({ content: "x" });
+    stream.push({ finishReason: "stop", stopString: "END" });
+    stream.push({ usage });
+    expect(stream.finish().at(-2)?.data).toMatchObject({ delta: { stop_reason: "stop_sequence", stop_sequence: "END" } });
   });
 
   it("is not complete before the router sends a finish reason", () => {

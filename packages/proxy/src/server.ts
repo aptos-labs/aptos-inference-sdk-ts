@@ -9,6 +9,7 @@ import {
   parseCompletion,
   RequestError,
   UpstreamError,
+  withErrorCode,
   type ChatDelta,
   type ChatRequest,
   type ChatUsage,
@@ -37,8 +38,10 @@ export interface ProxyOptions {
   /** Model for requests that name a Claude model. Claude Code names one for some background requests. */
   defaultModel?: string;
   usage?: UsageTally;
-  /** Receives one line per request, and one per tool type the proxy left out. The lines hold no content. */
+  /** Receives one line per request. The line holds no content. */
   log?: (line: string) => void;
+  /** Receives one line per tool type that the proxy leaves out of the requests. */
+  warn?: (line: string) => void;
   /** Milliseconds of silence on a Messages stream before the proxy sends a ping. */
   pingMs?: number;
 }
@@ -73,14 +76,14 @@ const PING: SseEvent = { event: "ping", data: { type: "ping" } };
 export function createProxy(options: ProxyOptions): Server {
   const warned = new Set<string>();
   return createServer((req, res) => {
-    void handle(req, res, options, warned);
+    handle(req, res, options, warned).catch(() => res.destroy());
   });
 }
 
 async function handle(req: IncomingMessage, res: ServerResponse, options: ProxyOptions, warned: Set<string>): Promise<void> {
   const started = Date.now();
-  const path = new URL(req.url ?? "/", "http://localhost").pathname.replace(/\/+$/, "") || "/";
-  const family: Family = path.startsWith("/v1/messages") ? "anthropic" : "openai";
+  const path = targetPath(req);
+  const family: Family = path?.startsWith("/v1/messages") === true ? "anthropic" : "openai";
   const controller = new AbortController();
   res.on("close", () => {
     // The caller left: stop the router's generation.
@@ -88,28 +91,42 @@ async function handle(req: IncomingMessage, res: ServerResponse, options: ProxyO
   });
   res.on("error", () => undefined);
   const note: Exchange["note"] = {};
+  let authorized = false;
   try {
     guardLocal(req);
+    if (path === undefined) throw new RequestError(400, "the request target is not a valid URL");
     const probe = req.method === "GET" || req.method === "HEAD";
     if (probe && (path === "/" || path === "/health" || path === "/api/hello")) {
       sendJson(res, 200, { status: "ok" });
     } else {
       const authorization = authorize(req, options);
+      authorized = true;
       await route({ req, res, options, path, family, authorization, signal: controller.signal, warned, note });
     }
   } catch (error) {
     const status = error instanceof RequestError ? error.status : 502;
     if (status === 401 && options.usage !== undefined) options.usage.refused += 1;
     // Not failures of the tool's requests: a 404 answers an optional route such as count_tokens,
-    // and a 403 refuses a request that did not come from a local tool.
-    else if (status !== 403 && status !== 404 && !controller.signal.aborted) note.failure = `${status}: ${failureText(error)}`;
-    if (controller.signal.aborted || res.headersSent) res.end();
+    // and a request that is not authorized did not come from the tool.
+    else if (authorized && status !== 404 && !controller.signal.aborted) note.failure = `${status}: ${failureSummary(error)}`;
+    if (controller.signal.aborted) res.end();
+    // The caller has a part of the reply. A normal end would make that part look complete.
+    else if (res.headersSent) res.destroy();
     else sendError(res, family, status, failureText(error));
   }
   if (note.failure !== undefined) options.usage?.fail(note.failure);
   const usage = note.usage;
   const counts = usage === undefined ? "" : ` in=${usage.promptTokens} cached=${usage.cachedTokens} out=${usage.completionTokens}`;
-  options.log?.(`${req.method} ${path} ${res.statusCode} ${Date.now() - started}ms${note.model === undefined ? "" : ` model=${note.model}`}${counts}`);
+  options.log?.(`${req.method} ${path ?? "(invalid target)"} ${res.statusCode} ${Date.now() - started}ms${note.model === undefined ? "" : ` model=${note.model}`}${counts}`);
+}
+
+/** The path that the request asks for, or undefined when the target is not a URL. */
+function targetPath(req: IncomingMessage): string | undefined {
+  try {
+    return new URL(req.url ?? "/", "http://localhost").pathname.replace(/\/+$/, "") || "/";
+  } catch {
+    return undefined;
+  }
 }
 
 /** Refuses web pages and DNS rebinding: both can reach a loopback port from a browser. */
@@ -158,7 +175,7 @@ async function forward(x: Exchange): Promise<void> {
     init.headers = { authorization: x.authorization, "content-type": "application/json" };
   }
   const upstream = await x.options.upstream.fetch(x.options.upstream.baseURL + x.path.slice("/v1".length), init);
-  if (!upstream.ok) x.note.failure = `${upstream.status}: the router answered ${x.req.method ?? "GET"} ${x.path} with an error`;
+  if (!upstream.ok) x.note.failure = routerFailure(x, upstream);
   const headers: Record<string, string> = {};
   for (const name of ["content-type", "retry-after"]) {
     const value = upstream.headers.get(name);
@@ -182,12 +199,12 @@ async function messages(x: Exchange): Promise<void> {
   const upstream = await post(x, chat);
   if (!upstream.ok) return relayError(x, upstream);
   if (chat.stream !== true) {
-    const completion = parseCompletion(await upstream.json());
+    const completion = parseCompletion(routerJson(await upstream.text(), "reply"));
     record(x, chat.model, completion.usage);
-    sendJson(x.res, 200, chatToMessage(completion, requested));
+    sendJson(x.res, 200, chatToMessage(completion, requested, chat.stop));
     return;
   }
-  const stream = new MessageStream(requested);
+  const stream = new MessageStream(requested, chat.stop);
   if (await relayStream(x, upstream, stream, PING)) record(x, chat.model, stream.usage);
 }
 
@@ -196,13 +213,13 @@ async function responses(x: Exchange): Promise<void> {
   for (const type of context.dropped) {
     if (x.warned.has(type)) continue;
     x.warned.add(type);
-    x.options.log?.(`not sent to the model: tool type ${JSON.stringify(type)}, which the router cannot serve`);
+    x.options.warn?.(`not sent to the model: tool type ${JSON.stringify(type)}, which the router cannot serve`);
   }
   const builder = new ResponseBuilder(chat.model, context);
   const upstream = await post(x, chat);
   if (!upstream.ok) return relayError(x, upstream);
   if (chat.stream !== true) {
-    const completion = parseCompletion(await upstream.json());
+    const completion = parseCompletion(routerJson(await upstream.text(), "reply"));
     const delta: ChatDelta = { toolCalls: completion.toolCalls.map((call, index) => ({ index, ...call })), usage: completion.usage };
     if (completion.reasoning !== "") delta.reasoning = completion.reasoning;
     if (completion.content !== "") delta.content = completion.content;
@@ -255,14 +272,14 @@ async function relayStream(x: Exchange, upstream: Response, translator: StreamTr
     await send(translator.start());
     for await (const data of sseData(upstream.body)) {
       if (data === "[DONE]") break;
-      await send(translator.push(parseChunk(parseStreamJson(data))));
+      await send(translator.push(parseChunk(routerJson(data, "stream chunk"))));
     }
     if (!translator.complete) throw new UpstreamError("the router closed the stream before the reply was complete");
     await send(translator.finish());
     return true;
   } catch (error) {
     if (!x.signal.aborted) {
-      x.note.failure = `stream: ${failureText(error)}`;
+      x.note.failure = `stream: ${failureSummary(error)}`;
       await send(translator.fail(failureText(error))).catch(() => undefined);
     }
     return false;
@@ -281,7 +298,7 @@ async function relayError(x: Exchange, upstream: Response): Promise<void> {
     parsed = undefined;
   }
   const message = errorMessage(parsed, text.trim().slice(0, 500) || `the router answered ${upstream.status}`);
-  x.note.failure = `${upstream.status}: ${message}`;
+  x.note.failure = routerFailure(x, upstream, parsed);
   const retryAfter = upstream.headers.get("retry-after");
   const headers: Record<string, string> = retryAfter === null ? {} : { "retry-after": retryAfter };
   const relayed = x.family === "openai" && isObject(parsed) && parsed.error !== undefined;
@@ -312,11 +329,11 @@ function readJson(text: string): unknown {
   }
 }
 
-function parseStreamJson(data: string): unknown {
+function routerJson(text: string, part: string): unknown {
   try {
-    return JSON.parse(data);
+    return JSON.parse(text);
   } catch {
-    throw new UpstreamError("the router sent a stream chunk that is not JSON");
+    throw new UpstreamError(`the router sent a ${part} that is not JSON`);
   }
 }
 
@@ -330,6 +347,16 @@ function failureText(error: unknown): string {
   // Attestation and transport errors of the SDK client arrive here. Their name says which one.
   const cause = error.cause instanceof Error ? ` (${error.cause.message})` : "";
   return `the request did not complete: ${error.name}: ${error.message}${cause}`;
+}
+
+/** The text of a failure for the usage tally. */
+function failureSummary(error: unknown): string {
+  return error instanceof UpstreamError ? error.summary : failureText(error);
+}
+
+/** The text of an error reply of the router for the usage tally. */
+function routerFailure(x: Exchange, upstream: Response, body?: unknown): string {
+  return withErrorCode(`${upstream.status}: the router answered ${x.req.method} ${x.path} with an error`, body);
 }
 
 function errorBody(family: Family, status: number, message: string): JsonObject {

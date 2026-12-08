@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { errorMessage, mapEffort, parseChunk, parseCompletion, UpstreamError } from "../src/chat.js";
+import { errorMessage, mapEffort, parseChunk, parseCompletion, UpstreamError, withErrorCode } from "../src/chat.js";
 import { sseData } from "../src/sse.js";
 
 describe("parseChunk", () => {
@@ -11,6 +11,7 @@ describe("parseChunk", () => {
     expect(parseChunk({ choices: [{ delta: { reasoning_content: "old name" } }] })).toEqual({ reasoning: "old name" });
     expect(parseChunk({ choices: [{ delta: { content: "pong", p: "abc" }, finish_reason: null }] })).toEqual({ content: "pong" });
     expect(parseChunk({ choices: [{ delta: { p: "abc" }, finish_reason: "tool_calls", stop_reason: 163586 }] })).toEqual({ finishReason: "tool_calls" });
+    expect(parseChunk({ choices: [{ delta: { p: "abc" }, finish_reason: "stop", stop_reason: "END" }] })).toEqual({ finishReason: "stop", stopString: "END" });
   });
 
   it("reads tool call fragments", () => {
@@ -27,7 +28,8 @@ describe("parseChunk", () => {
   });
 
   it("raises an error that the router reports inside a stream", () => {
-    expect(() => parseChunk({ error: { message: "The engine stopped." } })).toThrow(new UpstreamError("The engine stopped."));
+    expect(() => parseChunk({ error: { message: "The engine stopped." } })).toThrow("The engine stopped.");
+    expect(() => parseChunk({ error: { message: "The engine stopped." } })).toThrow(UpstreamError);
     expect(() => parseChunk("text")).toThrow(UpstreamError);
   });
 });
@@ -46,8 +48,10 @@ describe("parseCompletion", () => {
       content: "",
       toolCalls: [{ id: "chatcmpl-tool-1", name: "get_time", arguments: '{"city": "UTC"}' }],
       finishReason: "tool_calls",
+      stopString: undefined,
       usage: { promptTokens: 10, cachedTokens: 0, completionTokens: 5, reasoningTokens: 0 },
     });
+    expect(parseCompletion({ choices: [{ message: { content: "x" }, finish_reason: "stop", stop_reason: "END" }] }).stopString).toBe("END");
   });
 
   it("refuses a body with no message", () => {
@@ -70,6 +74,16 @@ describe("errorMessage", () => {
     expect(errorMessage({ error: "b" }, "f")).toBe("b");
     expect(errorMessage({ detail: "c" }, "f")).toBe("c");
     expect(errorMessage(undefined, "f")).toBe("f");
+  });
+});
+
+describe("withErrorCode", () => {
+  it("adds only a code or a type that the router defines", () => {
+    expect(withErrorCode("failed", { error: { code: "model_not_found", type: "invalid_request_error", message: "m" } })).toBe("failed (model_not_found)");
+    expect(withErrorCode("failed", { error: { code: null, type: "server_error" } })).toBe("failed (server_error)");
+    expect(withErrorCode("failed", { error: { code: 400, type: "text of the request" } })).toBe("failed");
+    expect(withErrorCode("failed", { error: "server_error" })).toBe("failed");
+    expect(withErrorCode("failed", undefined)).toBe("failed");
   });
 });
 

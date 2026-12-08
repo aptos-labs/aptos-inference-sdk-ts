@@ -248,12 +248,12 @@ interface TextItem {
 }
 
 interface CallItem {
-  index: number;
+  /** The place in the output, or undefined before the call is announced. */
+  index: number | undefined;
   id: string;
   callId: string;
   name: string;
   args: string;
-  announced: boolean;
 }
 
 /** Collects chat-completion deltas into a Responses reply, as stream events and as one object. */
@@ -295,8 +295,10 @@ export class ResponseBuilder {
       if (this.reasoning === undefined) {
         this.closeMessage(events);
         this.reasoning = { index: this.reserve(), id: randomId("rs"), text: "" };
+        const where = { item_id: this.reasoning.id, output_index: this.reasoning.index, content_index: 0 };
         const item = { type: "reasoning", id: this.reasoning.id, summary: [], content: [] };
         events.push(this.event("response.output_item.added", { output_index: this.reasoning.index, item }));
+        events.push(this.event("response.content_part.added", { ...where, part: { type: "reasoning_text", text: "" } }));
       }
       this.reasoning.text += delta.reasoning;
       events.push(
@@ -332,21 +334,20 @@ export class ResponseBuilder {
       if (call === undefined) {
         this.closeReasoning(events);
         this.closeMessage(events);
-        call = { index: this.reserve(), id: randomId("fc"), callId: fragment.id ?? randomId("call"), name: "", args: "", announced: false };
+        call = { index: undefined, id: randomId("fc"), callId: fragment.id ?? randomId("call"), name: "", args: "" };
         this.calls.set(fragment.index, call);
       }
-      if (fragment.name !== undefined && call.name === "") call.name = fragment.name;
-      // A custom tool call is sent whole: its input is inside the JSON arguments.
-      const streamed = call.name !== "" && this.context.tools.get(call.name)?.kind !== "custom";
-      if (streamed && !call.announced) {
-        call.announced = true;
-        const item = this.callItem(call, "in_progress", "");
-        events.push(this.event("response.output_item.added", { output_index: call.index, item }));
-        if (call.args !== "") events.push(this.argumentsDelta(call, call.args));
+      let fresh = fragment.arguments ?? "";
+      call.args += fresh;
+      if (call.name === "") {
+        if (!fragment.name) continue;
+        call.name = fragment.name;
+        this.announce(call, events);
+        fresh = call.args;
       }
-      if (fragment.arguments !== undefined) {
-        call.args += fragment.arguments;
-        if (call.announced) events.push(this.argumentsDelta(call, fragment.arguments));
+      // The input of a custom tool is inside the JSON arguments, so it is sent when they are whole.
+      if (fresh !== "" && !this.isCustom(call)) {
+        events.push(this.event("response.function_call_arguments.delta", { item_id: call.id, output_index: call.index, delta: fresh }));
       }
     }
     return events;
@@ -354,19 +355,23 @@ export class ResponseBuilder {
 
   finish(): SseEvent[] {
     const events: SseEvent[] = [];
-    this.closeReasoning(events);
-    this.closeMessage(events);
-    for (const call of this.calls.values()) {
-      const item = this.callItem(call, "completed", call.args);
-      this.output[call.index] = item;
-      if (call.announced) {
-        events.push(this.event("response.function_call_arguments.done", { item_id: call.id, output_index: call.index, arguments: call.args }));
-      } else {
-        events.push(this.event("response.output_item.added", { output_index: call.index, item }));
-      }
-      events.push(this.event("response.output_item.done", { output_index: call.index, item }));
-    }
+    // The token limit can cut off a call. A client must not run that call.
     const status = this.finishReason === "length" ? "incomplete" : "completed";
+    this.closeReasoning(events);
+    this.closeMessage(events, status);
+    for (const call of this.calls.values()) {
+      const index = call.index ?? this.announce(call, events);
+      const where = { item_id: call.id, output_index: index };
+      const item = this.callItem(call, status, call.args);
+      this.output[index] = item;
+      if (this.isCustom(call)) {
+        events.push(this.event("response.custom_tool_call_input.delta", { ...where, delta: item.input }));
+        events.push(this.event("response.custom_tool_call_input.done", { ...where, input: item.input }));
+      } else {
+        events.push(this.event("response.function_call_arguments.done", { ...where, arguments: call.args }));
+      }
+      events.push(this.event("response.output_item.done", { output_index: index, item }));
+    }
     events.push(this.event(`response.${status}`, { response: this.response(status) }));
     return events;
   }
@@ -392,8 +397,16 @@ export class ResponseBuilder {
     return { event: type, data };
   }
 
-  private argumentsDelta(call: CallItem, delta: string): SseEvent {
-    return this.event("response.function_call_arguments.delta", { item_id: call.id, output_index: call.index, delta });
+  /** Gives the call the next place in the output, so that clients get the places in order. */
+  private announce(call: CallItem, events: SseEvent[]): number {
+    const index = this.reserve();
+    call.index = index;
+    events.push(this.event("response.output_item.added", { output_index: index, item: this.callItem(call, "in_progress", "") }));
+    return index;
+  }
+
+  private isCustom(call: CallItem): boolean {
+    return this.context.tools.get(call.name)?.kind === "custom";
   }
 
   private callItem(call: CallItem, status: string, args: string): JsonObject {
@@ -411,19 +424,21 @@ export class ResponseBuilder {
     if (open === undefined) return;
     this.reasoning = undefined;
     const where = { item_id: open.id, output_index: open.index, content_index: 0 };
-    const item = { type: "reasoning", id: open.id, summary: [], content: [{ type: "reasoning_text", text: open.text }] };
+    const part = { type: "reasoning_text", text: open.text };
+    const item = { type: "reasoning", id: open.id, summary: [], content: [part] };
     this.output[open.index] = item;
     events.push(this.event("response.reasoning_text.done", { ...where, text: open.text }));
+    events.push(this.event("response.content_part.done", { ...where, part }));
     events.push(this.event("response.output_item.done", { output_index: open.index, item }));
   }
 
-  private closeMessage(events: SseEvent[]): void {
+  private closeMessage(events: SseEvent[], status = "completed"): void {
     const open = this.message;
     if (open === undefined) return;
     this.message = undefined;
     const where = { item_id: open.id, output_index: open.index, content_index: 0 };
     const part = { type: "output_text", text: open.text, annotations: [] };
-    const item = { type: "message", id: open.id, role: "assistant", status: "completed", content: [part] };
+    const item = { type: "message", id: open.id, role: "assistant", status, content: [part] };
     this.output[open.index] = item;
     events.push(this.event("response.output_text.done", { ...where, text: open.text }));
     events.push(this.event("response.content_part.done", { ...where, part }));

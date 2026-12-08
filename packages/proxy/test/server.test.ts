@@ -2,6 +2,9 @@ import { once } from "node:events";
 import { request, type IncomingHttpHeaders, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 
+import OpenAI from "openai";
+import { accumulateResponse } from "openai/lib/responses/ResponseAccumulator";
+import type { Response as ResponsesReply, Tool } from "openai/resources/responses/responses";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { createProxy, type ProxyOptions } from "../src/server.js";
@@ -71,12 +74,12 @@ function completion(message: Record<string, unknown>, finish = "stop"): Response
 }
 
 /** A chat-completions stream. `done: false` ends it with no finish reason and no [DONE]. */
-function stream(deltas: Record<string, unknown>[], { done = true, delayMs = 0 } = {}): Response {
+function stream(deltas: Record<string, unknown>[], { done = true, delayMs = 0, last = {} as Record<string, unknown> } = {}): Response {
   const encoder = new TextEncoder();
-  const chunks = deltas.map((delta) => ({ choices: [{ index: 0, delta: { p: "abc", ...delta }, finish_reason: null }], usage: null }));
+  const chunks: unknown[] = deltas.map((delta) => ({ choices: [{ index: 0, delta: { p: "abc", ...delta }, finish_reason: null }], usage: null }));
   if (done) {
-    chunks.push({ choices: [{ index: 0, delta: { p: "abc" }, finish_reason: "stop" }], usage: null });
-    chunks.push({ choices: [], usage: USAGE } as never);
+    chunks.push({ choices: [{ index: 0, delta: { p: "abc" }, finish_reason: "stop", ...last }], usage: null });
+    chunks.push({ choices: [], usage: USAGE });
   }
   const body = new ReadableStream<Uint8Array>({
     async start(controller) {
@@ -120,6 +123,17 @@ describe("local access", () => {
     expect(calls).toHaveLength(0);
     // The request did not come from the tool, so it is not one of the tool's failures.
     expect(usage.failed).toBe(0);
+  });
+
+  it("answers a request target that is not a URL and keeps running", async () => {
+    const usage = new UsageTally();
+    const { call, calls } = await start(() => json({}), { usage });
+    expect((await call("GET", "//", undefined, { host: "attacker.example", origin: "https://attacker.example" })).status).toBe(403);
+    expect((await call("GET", "//", undefined, {})).status).toBe(400);
+    expect((await call("GET", "/health", undefined, {})).status).toBe(200);
+    expect(calls).toHaveLength(0);
+    // Neither request came from the tool.
+    expect([usage.failed, usage.refused]).toEqual([0, 0]);
   });
 
   it("answers the health probes without a credential", async () => {
@@ -231,6 +245,17 @@ describe("POST /v1/messages", () => {
     expect(usage.requests).toBe(1);
   });
 
+  it("reports the stop sequence that ended a reply", async () => {
+    const ended = { finish_reason: "stop", stop_reason: "END" };
+    const reply = { choices: [{ index: 0, message: { role: "assistant", content: "Hi" }, ...ended }], usage: USAGE };
+    const { call } = await start((entry) => ((entry.body as { stream?: boolean }).stream ? stream([{ content: "Hi" }], { last: ended }) : json(reply)));
+    const expected = { stop_reason: "stop_sequence", stop_sequence: "END" };
+    const request = { ...HELLO, stop_sequences: ["STOP", "END"] };
+    expect(JSON.parse((await call("POST", "/v1/messages", request)).text)).toMatchObject(expected);
+    const seen = events((await call("POST", "/v1/messages", { ...request, stream: true })).text);
+    expect(seen.at(-2)?.data).toMatchObject({ type: "message_delta", delta: expected });
+  });
+
   it("reports a stream that the router cut", async () => {
     const usage = new UsageTally();
     const { call } = await start(() => stream([{ content: "Hi" }], { done: false }), { usage });
@@ -251,12 +276,34 @@ describe("POST /v1/messages", () => {
 
   it("relays a router error in the Anthropic format", async () => {
     const usage = new UsageTally();
-    const { call } = await start(() => json({ error: { message: "Too many requests.", type: "rate_limit" } }, 429, { "retry-after": "7" }), { usage });
+    const error = { message: "Too many requests.", type: "rate_limit_error", code: "rate_limit_exceeded" };
+    const { call } = await start(() => json({ error }, 429, { "retry-after": "7" }), { usage });
     const reply = await call("POST", "/v1/messages", HELLO);
     expect(reply.status).toBe(429);
-    expect([usage.requests, usage.failed, usage.lastFailure]).toEqual([0, 1, "429: Too many requests."]);
+    expect([usage.requests, usage.failed]).toEqual([0, 1]);
+    expect(usage.lastFailure).toBe("429: the router answered POST /v1/messages with an error (rate_limit_exceeded)");
     expect(reply.headers["retry-after"]).toBe("7");
     expect(JSON.parse(reply.text)).toEqual({ type: "error", error: { type: "rate_limit_error", message: "Too many requests." } });
+  });
+
+  it("keeps the router's text out of the usage tally", async () => {
+    // A model server quotes the request in some of its errors.
+    const text = "the input 'my private prompt' is not valid";
+    const error = `the router answered POST /v1/messages with an error`;
+    const cases: [Response, string][] = [
+      [json({ error: { message: text, type: "invalid_request_error", code: null } }, 400), `400: ${error} (invalid_request_error)`],
+      [json({ error: { message: text, type: text, code: text } }, 400), `400: ${error}`],
+      [new Response(text, { status: 500 }), `500: ${error}`],
+      [new Response(text, { status: 200 }), "502: the router sent a reply that is not JSON"],
+      [new Response(`data: ${JSON.stringify({ error: { message: text, code: "upstream_error" } })}\n\n`), "stream: the router reported an error (upstream_error)"],
+      [new Response(`data: ${text}\n\n`), "stream: the router sent a stream chunk that is not JSON"],
+    ];
+    for (const [response, failure] of cases) {
+      const usage = new UsageTally();
+      const { call } = await start(() => response, { usage });
+      await call("POST", "/v1/messages", { ...HELLO, stream: failure.startsWith("stream") });
+      expect(usage.lastFailure).toBe(failure);
+    }
   });
 
   it("refuses a request it cannot translate and does not call the router", async () => {
@@ -318,8 +365,12 @@ describe("POST /v1/responses", () => {
 
   it("translates a request and its reply", async () => {
     const lines: string[] = [];
+    const warnings: string[] = [];
     const toolCalls = [{ id: "call_1", type: "function", function: { name: "run", arguments: "{}" } }];
-    const { call, calls } = await start(() => completion({ content: null, tool_calls: toolCalls }, "tool_calls"), { log: (line) => lines.push(line) });
+    const { call, calls } = await start(() => completion({ content: null, tool_calls: toolCalls }, "tool_calls"), {
+      log: (line) => lines.push(line),
+      warn: (line) => warnings.push(line),
+    });
     const reply = await call("POST", "/v1/responses", body);
     await call("POST", "/v1/responses", body);
     expect(reply.status).toBe(200);
@@ -335,8 +386,8 @@ describe("POST /v1/responses", () => {
       usage: { input_tokens: 100, output_tokens: 7 },
     });
     // One line names the tool type the proxy left out, however many requests carry it.
-    expect(lines.filter((line) => line.includes("web_search"))).toHaveLength(1);
-    expect(lines.filter((line) => line.startsWith("POST /v1/responses 200"))).toHaveLength(2);
+    expect(warnings).toEqual([expect.stringContaining("web_search")]);
+    expect(lines).toEqual([expect.stringMatching(/^POST \/v1\/responses 200 /), expect.stringMatching(/^POST \/v1\/responses 200 /)]);
   });
 
   it("translates a stream", async () => {
@@ -387,11 +438,71 @@ describe("OpenAI routes that need no translation", () => {
     expect([usage.failed, usage.lastFailure]).toEqual([1, "503: the router answered POST /v1/completions with an error"]);
   });
 
+  it("breaks off its reply when the router's reply breaks off", async () => {
+    const usage = new UsageTally();
+    let breakOff = (): void => undefined;
+    const { port } = await start(() => {
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode("data: {}\n\n"));
+          breakOff = () => controller.error(new Error("connection reset"));
+        },
+      });
+      return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+    }, { usage });
+    const headers = { authorization: "Bearer router-key" };
+    const reply = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, { method: "POST", headers, body: JSON.stringify(HELLO) });
+    expect(reply.status).toBe(200);
+    breakOff();
+    // A reply with a normal end would look complete to the caller.
+    await expect(reply.text()).rejects.toThrow();
+    expect(usage.failed).toBe(1);
+  });
+
   it("has no other route", async () => {
     const { call, calls } = await start(() => json({}));
     const reply = await call("POST", "/v1/embeddings", { model: "m", input: "x" });
     expect(reply.status).toBe(404);
     expect(JSON.parse(reply.text)).toMatchObject({ error: { type: "invalid_request_error" } });
     expect(calls).toHaveLength(0);
+  });
+});
+
+describe("the OpenAI SDK", () => {
+  const tools: Tool[] = [
+    { type: "custom", name: "apply_patch" },
+    { type: "function", name: "run", parameters: { type: "object" }, strict: false },
+  ];
+  const fragment = (index: number, args: string, start?: { id: string; name: string }) => ({
+    tool_calls: [{ index, ...(start && { id: start.id }), function: { ...(start && { name: start.name }), arguments: args } }],
+  });
+  const deltas = [
+    { reasoning: "Pl" },
+    { reasoning: "an." },
+    { content: "Hi" },
+    fragment(0, '{"input":', { id: "call_a", name: "apply_patch" }),
+    fragment(1, "{}", { id: "call_b", name: "run" }),
+    fragment(0, '"*** Begin Patch"}'),
+  ];
+  const output = [
+    { type: "reasoning", content: [{ type: "reasoning_text", text: "Plan." }] },
+    { type: "message", status: "completed", content: [{ type: "output_text", text: "Hi" }] },
+    { type: "custom_tool_call", call_id: "call_a", name: "apply_patch", input: "*** Begin Patch" },
+    { type: "function_call", call_id: "call_b", name: "run", arguments: "{}", status: "completed" },
+  ];
+
+  it("reads a Responses stream with reasoning, text and tool calls", async () => {
+    const { port } = await start(() => stream(deltas));
+    const client = new OpenAI({ apiKey: "router-key", baseURL: `http://127.0.0.1:${port}/v1`, maxRetries: 0 });
+    const request = { model: "glm-5.3", input: "Hello", tools };
+    expect((await client.responses.stream(request).finalResponse()).output).toMatchObject(output);
+
+    let before: ResponsesReply | undefined;
+    for await (const event of await client.responses.create({ ...request, stream: true })) {
+      // The final event carries the whole response: the events before it must build the same one.
+      if (event.type === "response.completed") break;
+      before = accumulateResponse(event, before);
+    }
+    expect(before?.output).toMatchObject(output);
   });
 });

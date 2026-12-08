@@ -14,7 +14,7 @@ export class UsageTally {
   refused = 0;
   /** Requests that ended with an error of the router or the proxy. They are not in the token counts. */
   failed = 0;
-  /** The error of the last failed request: a status and an error message, never content of a request. */
+  /** The error of the last failed request. It has no text of the router, which can quote the request. */
   lastFailure: string | undefined;
 
   fail(error: string): void {

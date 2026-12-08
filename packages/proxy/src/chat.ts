@@ -25,7 +25,11 @@ export class RequestError extends Error {
 
 /** A failure reported by the router, or a reply the proxy cannot translate. */
 export class UpstreamError extends Error {
-  constructor(message: string) {
+  constructor(
+    message: string,
+    /** The message with no text of the router, which can quote the request. */
+    readonly summary = message,
+  ) {
     super(message);
     this.name = "UpstreamError";
   }
@@ -94,6 +98,8 @@ export interface ChatDelta {
   content?: string;
   toolCalls?: ToolCallDelta[];
   finishReason?: string;
+  /** The stop string that ended the reply. */
+  stopString?: string;
   usage?: ChatUsage;
 }
 
@@ -108,6 +114,7 @@ export interface ChatCompletion {
   content: string;
   toolCalls: CompletedToolCall[];
   finishReason: string | undefined;
+  stopString: string | undefined;
   usage: ChatUsage;
 }
 
@@ -162,16 +169,52 @@ export function errorMessage(body: unknown, fallback: string): string {
   return fallback;
 }
 
+/** The error codes and types of the router. A field with another value can quote the request. */
+const ERROR_CODES = new Set([
+  "authentication_error",
+  "body_read_failed",
+  "document_processing_failed",
+  "insufficient_quota",
+  "invalid_api_key",
+  "invalid_json",
+  "invalid_request_error",
+  "method_not_allowed",
+  "missing_api_key",
+  "model_mismatch",
+  "model_not_found",
+  "model_unavailable",
+  "not_found_error",
+  "permission_error",
+  "rate_limit_error",
+  "rate_limit_exceeded",
+  "request_too_large",
+  "server_error",
+  "server_is_overloaded",
+  "service_unavailable_error",
+  "upstream_error",
+]);
+
+/** `text`, with the code of the router error in `body` when the error has a known one. */
+export function withErrorCode(text: string, body: unknown): string {
+  const error = isObject(body) && isObject(body.error) ? body.error : {};
+  const code = [error.code, error.type].find((value) => typeof value === "string" && ERROR_CODES.has(value));
+  return code === undefined ? text : `${text} (${String(code)})`;
+}
+
 /** Reads one `chat.completion.chunk`. Fields the proxy does not know are ignored. */
 export function parseChunk(chunk: unknown): ChatDelta {
   if (!isObject(chunk)) throw new UpstreamError("the router sent a stream chunk that is not an object");
-  if (chunk.error !== undefined) throw new UpstreamError(errorMessage(chunk, "the router reported an error"));
+  if (chunk.error !== undefined) {
+    const summary = "the router reported an error";
+    throw new UpstreamError(errorMessage(chunk, summary), withErrorCode(summary, chunk));
+  }
   const delta: ChatDelta = {};
   const usage = parseUsage(chunk.usage);
   if (usage !== undefined) delta.usage = usage;
   const choice = Array.isArray(chunk.choices) ? chunk.choices[0] : undefined;
   if (!isObject(choice)) return delta;
   if (typeof choice.finish_reason === "string") delta.finishReason = choice.finish_reason;
+  if (typeof choice.stop_reason === "string") delta.stopString = choice.stop_reason;
   const body = choice.delta;
   if (!isObject(body)) return delta;
   const reasoning = text(body.reasoning) ?? text(body.reasoning_content);
@@ -220,6 +263,7 @@ export function parseCompletion(body: unknown): ChatCompletion {
     content: text(message.content) ?? "",
     toolCalls,
     finishReason: typeof choice.finish_reason === "string" ? choice.finish_reason : undefined,
+    stopString: typeof choice.stop_reason === "string" ? choice.stop_reason : undefined,
     usage: parseUsage(body.usage) ?? NO_USAGE,
   };
 }

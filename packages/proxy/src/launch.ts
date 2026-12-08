@@ -65,8 +65,16 @@ export const NOT_INHERITED = [
   "CLAUDE_CODE_SDK_HAS_HOST_AUTH_REFRESH",
 ] as const;
 
+/** The user's `NO_PROXY` entries and the loopback host: an HTTP proxy must not get the tool's requests to this proxy. */
+function noProxy(env: NodeJS.ProcessEnv): { NO_PROXY: string; no_proxy: string } {
+  const entries = [env.NO_PROXY, env.no_proxy].flatMap((value) => (value ?? "").split(/[\s,]+/)).filter((entry) => entry !== "");
+  // "*" is for every host, but only when it is the whole value.
+  const value = entries.includes("*") ? "*" : [...new Set([...entries, "127.0.0.1", "localhost"])].join(",");
+  return { NO_PROXY: value, no_proxy: value };
+}
+
 function inherited(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  const out: NodeJS.ProcessEnv = { ...env };
+  const out: NodeJS.ProcessEnv = { ...env, ...noProxy(env) };
   for (const name of NOT_INHERITED) delete out[name];
   return out;
 }
@@ -81,6 +89,12 @@ function flagValue(args: readonly string[], name: string, short?: string): strin
     }
   }
   return undefined;
+}
+
+/** The model that the caller selects with the tool's own flag, as arguments for a resume. */
+function modelArguments(args: readonly string[], short?: string): string[] {
+  const model = flagValue(args, "--model", short);
+  return model ? ["--model", model] : [];
 }
 
 /**
@@ -124,6 +138,7 @@ function claude(options: LaunchOptions): LaunchPlan {
     // The router's models do not take Anthropic's pre-release request fields or its attribution block.
     CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS: "1",
     CLAUDE_CODE_ATTRIBUTION_HEADER: "0",
+    ...noProxy(options.env),
   };
   // The user's and the project's settings files can set these variables too, and a settings file
   // wins over the process environment. The --settings flag wins over those files. The token is
@@ -136,8 +151,16 @@ function claude(options: LaunchOptions): LaunchPlan {
     args: ["--settings", settings, ...(selectsModel ? [] : ["--model", model]), ...session.add, ...options.args],
     env: { ...inherited(options.env), ...variables },
     files: [{ path: settings, content: JSON.stringify({ env: variables }) }],
-    resume: session.resume,
+    resume: session.resume && [...modelArguments(options.args), ...session.resume],
   };
+}
+
+function codexResume(args: readonly string[]): string[] | undefined {
+  if (args.includes("--ephemeral")) return undefined;
+  // Codex chooses the session id. With no id, `codex resume` lists the sessions to choose from.
+  // The list leaves out `codex exec` sessions unless it is asked to include them.
+  const exec = args[0] === "e" || args.includes("exec");
+  return [...modelArguments(args, "-m"), "resume", ...(exec ? ["--include-non-interactive"] : [])];
 }
 
 function codex(options: LaunchOptions): LaunchPlan {
@@ -149,9 +172,7 @@ function codex(options: LaunchOptions): LaunchPlan {
     args: ["-c", 'model_provider="aptos"', "-c", `model_providers.aptos=${provider}`, "-c", `model=${JSON.stringify(options.model)}`, ...options.args],
     env: { ...inherited(options.env), [TOKEN_VARIABLE]: options.token },
     files: [],
-    // Codex chooses the session id. With no id, `codex resume` lists the sessions to choose from.
-    // The list leaves out `codex exec` sessions unless it is asked to include them.
-    resume: options.args[0] === "e" || options.args.includes("exec") ? ["resume", "--include-non-interactive"] : ["resume"],
+    resume: codexResume(options.args),
   };
 }
 

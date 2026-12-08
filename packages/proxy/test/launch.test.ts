@@ -77,6 +77,36 @@ describe("planLaunch", () => {
     expect(planLaunch("claude", { ...base, args: ["--model=other-model"] }).args.slice(4)).toEqual(["--model=other-model"]);
   });
 
+  it("resumes with the model that the caller selects for the tool", () => {
+    const id = "0d6f7a43-2b7e-4c1a-9b55-3f0a6c2d8e11";
+    const resume = (tool: "claude" | "codex", args: string[]) => planLaunch(tool, { ...base, args }).resume;
+    expect(resume("claude", ["--model", "other-model", "--resume", id])).toEqual(["--model", "other-model", "--resume", id]);
+    expect(resume("claude", ["--model=other-model", "-c"])).toEqual(["--model", "other-model", "--resume"]);
+    expect(resume("codex", ["--model=other-model"])).toEqual(["--model", "other-model", "resume"]);
+    expect(resume("codex", ["exec", "-m", "other-model", "hello"])).toEqual(["--model", "other-model", "resume", "--include-non-interactive"]);
+  });
+
+  it("keeps the tool's requests to the proxy off the user's HTTP proxy", () => {
+    const proxied = { HTTP_PROXY: "http://proxy.example:8080", HTTPS_PROXY: "http://proxy.example:8080", ALL_PROXY: "socks5://proxy.example:1080" };
+    const noProxy = (tool: "claude" | "codex", env: NodeJS.ProcessEnv) => {
+      const plan = planLaunch(tool, { ...base, env: { ...base.env, ...proxied, ...env } });
+      expect(plan.env).toMatchObject(proxied);
+      const settings = plan.files.map((file) => (JSON.parse(file.content) as { env: NodeJS.ProcessEnv }).env);
+      // Some tools read one spelling and some the other, so both have the same value.
+      const values = [plan.env, ...settings].flatMap(({ NO_PROXY, no_proxy }) => [NO_PROXY, no_proxy]);
+      expect(values).toHaveLength(tool === "claude" ? 4 : 2);
+      expect(new Set(values).size).toBe(1);
+      return values[0];
+    };
+    for (const tool of ["claude", "codex"] as const) {
+      expect(noProxy(tool, {})).toBe("127.0.0.1,localhost");
+      expect(noProxy(tool, { NO_PROXY: "git.example, .corp.example" })).toBe("git.example,.corp.example,127.0.0.1,localhost");
+      expect(noProxy(tool, { NO_PROXY: "git.example", no_proxy: "localhost git.example .corp.example" })).toBe("git.example,localhost,.corp.example,127.0.0.1");
+      // The user's own value already exempts every host.
+      expect(noProxy(tool, { no_proxy: "*" })).toBe("*");
+    }
+  });
+
   it("refuses a second --settings for Claude Code", () => {
     expect(() => planLaunch("claude", { ...base, args: ["--settings", "{}"] })).toThrow(LaunchError);
     expect(() => planLaunch("claude", { ...base, args: ["--settings=mine.json"] })).toThrow(LaunchError);
@@ -124,6 +154,8 @@ describe("planLaunch", () => {
     // Codex's session list leaves out `codex exec` sessions by default.
     expect(plan.resume).toEqual(["resume", "--include-non-interactive"]);
     expect(planLaunch("codex", { ...base, args: [] }).resume).toEqual(["resume"]);
+    // A session that Codex does not save cannot be resumed.
+    expect(planLaunch("codex", { ...base, args: ["exec", "--ephemeral", "hello"] }).resume).toBeUndefined();
     expect(plan.env[TOKEN_VARIABLE]).toBe("session-token");
     expect(plan.env).not.toHaveProperty("APTOS_INFERENCE_API_KEY");
     expect(plan.args.join(" ")).not.toContain("session-token");
