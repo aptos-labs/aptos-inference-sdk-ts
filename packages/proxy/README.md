@@ -34,7 +34,7 @@ aptos-inference-proxy launch claude --model glm-5.3 -- -p "Explain this reposito
 2. It asks the router for its models. `--model` is optional when the router serves one model.
 3. It starts the proxy on a free loopback port.
 4. It starts the tool with a configuration that points to the proxy.
-5. When the tool exits, it stops the proxy. It prints the token counts per model and the command that resumes the session through the proxy.
+5. When the tool exits, it stops the proxy. It prints the token counts per model and the command that resumes the session through the proxy. If requests failed, it prints how many and the last error.
 
 The tool does not get the router API key. `launch` makes a random token for the session, and the proxy accepts only that token. The key stays in the proxy process. `launch` also removes `APTOS_INFERENCE_API_KEY`, `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` from the tool's environment, so the commands the tool runs do not see them. It removes `CLAUDE_CODE_ENTRYPOINT` and `CLAUDE_CODE_SDK_HAS_HOST_AUTH_REFRESH` too. A Claude host, such as the Claude desktop app, sets them for the sessions it starts. With them, Claude Code sends the host's credential in place of the session token.
 

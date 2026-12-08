@@ -218,7 +218,11 @@ async function launch(values: Values, tool: string | undefined, args: string[]):
       `warning: the proxy refused ${usage.refused} requests from ${command} because they did not carry the token of this session. ` +
         `A settings file of ${command} can set a different credential.`,
     );
-  } else if (usage.requests === 0) {
+  }
+  if (usage.failed > 0) {
+    console.error(`warning: ${usage.failed} requests from ${command} failed. The last error: ${usage.lastFailure ?? "(none)"}`);
+  }
+  if (usage.requests === 0 && usage.refused === 0 && usage.failed === 0) {
     console.error(
       `warning: ${command} sent no model request through the proxy. ` +
         "If it answered you, its requests went to another endpoint: check its settings files for a base URL or provider.",

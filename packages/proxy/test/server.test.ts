@@ -154,6 +154,8 @@ describe("credentials", () => {
     expect((await call("POST", "/v1/messages", HELLO, { authorization: "Bearer local-token" })).status).toBe(200);
     expect(calls).toHaveLength(1);
     expect([usage.refused, usage.requests]).toEqual([2, 1]);
+    // A refusal is not a failure of the router.
+    expect(usage.failed).toBe(0);
     expect(calls[0]?.headers.authorization).toBe("Bearer router-key");
     expect(JSON.stringify(calls[0])).not.toContain("local-token");
   });
@@ -227,10 +229,14 @@ describe("POST /v1/messages", () => {
   });
 
   it("reports a stream that the router cut", async () => {
-    const { call } = await start(() => stream([{ content: "Hi" }], { done: false }));
+    const usage = new UsageTally();
+    const { call } = await start(() => stream([{ content: "Hi" }], { done: false }), { usage });
     const seen = events((await call("POST", "/v1/messages", { ...HELLO, stream: true })).text);
     expect(seen.at(-1)).toMatchObject({ event: "error", data: { type: "error", error: { type: "api_error" } } });
     expect(seen.map((entry) => entry.event)).not.toContain("message_stop");
+    // A failed stream is a failure, not a request in the token counts.
+    expect([usage.requests, usage.failed]).toEqual([0, 1]);
+    expect(usage.lastFailure).toBe("stream: the router closed the stream before the reply was complete");
   });
 
   it("sends pings while the router is silent", async () => {
@@ -241,30 +247,37 @@ describe("POST /v1/messages", () => {
   });
 
   it("relays a router error in the Anthropic format", async () => {
-    const { call } = await start(() => json({ error: { message: "Too many requests.", type: "rate_limit" } }, 429, { "retry-after": "7" }));
+    const usage = new UsageTally();
+    const { call } = await start(() => json({ error: { message: "Too many requests.", type: "rate_limit" } }, 429, { "retry-after": "7" }), { usage });
     const reply = await call("POST", "/v1/messages", HELLO);
     expect(reply.status).toBe(429);
+    expect([usage.requests, usage.failed, usage.lastFailure]).toEqual([0, 1, "429: Too many requests."]);
     expect(reply.headers["retry-after"]).toBe("7");
     expect(JSON.parse(reply.text)).toEqual({ type: "error", error: { type: "rate_limit_error", message: "Too many requests." } });
   });
 
   it("refuses a request it cannot translate and does not call the router", async () => {
-    const { call, calls } = await start(() => json({}));
+    const usage = new UsageTally();
+    const { call, calls } = await start(() => json({}), { usage });
     const reply = await call("POST", "/v1/messages", { ...HELLO, tools: [{ name: "Later", defer_loading: true }] });
     expect(reply.status).toBe(400);
     expect(JSON.parse(reply.text)).toMatchObject({ type: "error", error: { type: "invalid_request_error" } });
     expect((await call("POST", "/v1/messages", undefined)).status).toBe(400);
     expect(calls).toHaveLength(0);
+    expect(usage.failed).toBe(2);
+    expect(usage.lastFailure).toBe("400: the request body is not valid JSON");
   });
 
   it("reports a failed connection to the router with the name of the error", async () => {
+    const usage = new UsageTally();
     const { call } = await start(() => {
       const error = new Error("certificate key is not the attested key");
       error.name = "PinMismatchError";
       throw error;
-    });
+    }, { usage });
     const reply = await call("POST", "/v1/messages", HELLO);
     expect(reply.status).toBe(502);
+    expect(usage.lastFailure).toContain("502: the request did not complete: PinMismatchError");
     expect(JSON.parse(reply.text)).toMatchObject({ type: "error", error: { type: "api_error", message: expect.stringContaining("PinMismatchError") as string } });
   });
 
@@ -331,9 +344,11 @@ describe("POST /v1/responses", () => {
   });
 
   it("reports a stream that the router cut", async () => {
-    const { call } = await start(() => stream([{ content: "Hi" }], { done: false }));
+    const usage = new UsageTally();
+    const { call } = await start(() => stream([{ content: "Hi" }], { done: false }), { usage });
     const seen = events((await call("POST", "/v1/responses", { ...body, stream: true })).text);
     expect(seen.at(-1)).toMatchObject({ event: "response.failed", data: { response: { status: "failed" } } });
+    expect([usage.requests, usage.failed]).toEqual([0, 1]);
   });
 
   it("relays a router error as the router wrote it", async () => {
@@ -357,10 +372,13 @@ describe("OpenAI routes that need no translation", () => {
   });
 
   it("forwards the model list and a router error status", async () => {
-    const { call, calls } = await start((entry) => (entry.url.endsWith("/models") ? json({ data: [{ id: "glm-5.3" }] }) : json({ error: "no" }, 503)));
+    const usage = new UsageTally();
+    const { call, calls } = await start((entry) => (entry.url.endsWith("/models") ? json({ data: [{ id: "glm-5.3" }] }) : json({ error: "no" }, 503)), { usage });
     expect(JSON.parse((await call("GET", "/v1/models")).text)).toEqual({ data: [{ id: "glm-5.3" }] });
     expect(calls[0]).toMatchObject({ url: `${BASE}/models`, method: "GET" });
+    expect(usage.failed).toBe(0);
     expect((await call("POST", "/v1/completions", { model: "m", prompt: "x" })).status).toBe(503);
+    expect([usage.failed, usage.lastFailure]).toEqual([1, "503: the router answered POST /v1/completions with an error"]);
   });
 
   it("has no other route", async () => {

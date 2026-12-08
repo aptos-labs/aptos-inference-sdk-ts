@@ -12,6 +12,15 @@ export class UsageTally {
   private readonly models = new Map<string, ModelTotals>();
   /** Requests that the proxy refused because their credential was missing or wrong. */
   refused = 0;
+  /** Requests that ended with an error of the router or the proxy. They are not in the token counts. */
+  failed = 0;
+  /** The error of the last failed request: a status and an error message, never content of a request. */
+  lastFailure: string | undefined;
+
+  fail(error: string): void {
+    this.failed += 1;
+    this.lastFailure = error;
+  }
 
   add(model: string, usage: ChatUsage): void {
     const totals = this.models.get(model) ?? { requests: 0, promptTokens: 0, cachedTokens: 0, completionTokens: 0 };

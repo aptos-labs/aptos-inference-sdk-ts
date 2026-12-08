@@ -54,7 +54,7 @@ interface Exchange {
   authorization: string;
   signal: AbortSignal;
   warned: Set<string>;
-  note: { model?: string; usage?: ChatUsage };
+  note: { model?: string; usage?: ChatUsage; failure?: string };
 }
 
 interface StreamTranslator {
@@ -98,11 +98,13 @@ async function handle(req: IncomingMessage, res: ServerResponse, options: ProxyO
       await route({ req, res, options, path, family, authorization, signal: controller.signal, warned, note });
     }
   } catch (error) {
-    if (error instanceof RequestError && error.status === 401 && options.usage !== undefined) options.usage.refused += 1;
+    const status = error instanceof RequestError ? error.status : 502;
+    if (status === 401 && options.usage !== undefined) options.usage.refused += 1;
+    else if (!controller.signal.aborted) note.failure = `${status}: ${failureText(error)}`;
     if (controller.signal.aborted || res.headersSent) res.end();
-    else if (error instanceof RequestError) sendError(res, family, error.status, error.message);
-    else sendError(res, family, 502, failureText(error));
+    else sendError(res, family, status, failureText(error));
   }
+  if (note.failure !== undefined) options.usage?.fail(note.failure);
   const usage = note.usage;
   const counts = usage === undefined ? "" : ` in=${usage.promptTokens} cached=${usage.cachedTokens} out=${usage.completionTokens}`;
   options.log?.(`${req.method} ${path} ${res.statusCode} ${Date.now() - started}ms${note.model === undefined ? "" : ` model=${note.model}`}${counts}`);
@@ -154,6 +156,7 @@ async function forward(x: Exchange): Promise<void> {
     init.headers = { authorization: x.authorization, "content-type": "application/json" };
   }
   const upstream = await x.options.upstream.fetch(x.options.upstream.baseURL + x.path.slice("/v1".length), init);
+  if (!upstream.ok) x.note.failure = `${upstream.status}: the router answered ${x.req.method ?? "GET"} ${x.path} with an error`;
   const headers: Record<string, string> = {};
   for (const name of ["content-type", "retry-after"]) {
     const value = upstream.headers.get(name);
@@ -183,8 +186,7 @@ async function messages(x: Exchange): Promise<void> {
     return;
   }
   const stream = new MessageStream(requested);
-  await relayStream(x, upstream, stream, PING);
-  record(x, chat.model, stream.usage);
+  if (await relayStream(x, upstream, stream, PING)) record(x, chat.model, stream.usage);
 }
 
 async function responses(x: Exchange): Promise<void> {
@@ -209,8 +211,7 @@ async function responses(x: Exchange): Promise<void> {
     sendJson(x.res, 200, builder.result());
     return;
   }
-  await relayStream(x, upstream, builder);
-  record(x, chat.model, builder.usage);
+  if (await relayStream(x, upstream, builder)) record(x, chat.model, builder.usage);
 }
 
 /** Sends the translated request. It changes `chat.model` to the model the router serves. */
@@ -227,7 +228,8 @@ function post(x: Exchange, chat: ChatRequest): Promise<Response> {
   });
 }
 
-async function relayStream(x: Exchange, upstream: Response, translator: StreamTranslator, ping?: SseEvent): Promise<void> {
+/** Relays a stream as translated events. Returns false when the stream failed or the caller left. */
+async function relayStream(x: Exchange, upstream: Response, translator: StreamTranslator, ping?: SseEvent): Promise<boolean> {
   if (upstream.body === null) throw new UpstreamError("the router sent a stream with no body");
   const { res } = x;
   res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache" });
@@ -255,8 +257,13 @@ async function relayStream(x: Exchange, upstream: Response, translator: StreamTr
     }
     if (!translator.complete) throw new UpstreamError("the router closed the stream before the reply was complete");
     await send(translator.finish());
+    return true;
   } catch (error) {
-    if (!x.signal.aborted) await send(translator.fail(failureText(error))).catch(() => undefined);
+    if (!x.signal.aborted) {
+      x.note.failure = `stream: ${failureText(error)}`;
+      await send(translator.fail(failureText(error))).catch(() => undefined);
+    }
+    return false;
   } finally {
     clearInterval(timer);
     res.end();
@@ -272,6 +279,7 @@ async function relayError(x: Exchange, upstream: Response): Promise<void> {
     parsed = undefined;
   }
   const message = errorMessage(parsed, text.trim().slice(0, 500) || `the router answered ${upstream.status}`);
+  x.note.failure = `${upstream.status}: ${message}`;
   const retryAfter = upstream.headers.get("retry-after");
   const headers: Record<string, string> = retryAfter === null ? {} : { "retry-after": retryAfter };
   const relayed = x.family === "openai" && isObject(parsed) && parsed.error !== undefined;
