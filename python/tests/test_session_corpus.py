@@ -11,13 +11,19 @@ import re
 import ssl
 from collections.abc import Callable
 from dataclasses import dataclass
+from unittest.mock import patch
 
 import pytest
 
 from aptos_inference_hermes._config import Router
-from aptos_inference_hermes._errors import OriginError, ReleaseNotPinnedError
+from aptos_inference_hermes._errors import (
+    FINAL_FAILURE,
+    OriginError,
+    ReleaseNotPinnedError,
+    classify_api_error,
+)
 from aptos_inference_hermes._session import ATTESTATION_PATH, SESSION_SECONDS, RouterSession
-from aptos_inference_hermes.verifier import verify_router_document
+from aptos_inference_hermes.verifier import _dcap, verify_router_document
 from aptos_inference_hermes.verifier._error import VerificationError
 from tests.conftest import REPO_ROOT
 
@@ -142,6 +148,18 @@ def test_rejects_a_document_for_another_nonce_and_caches_nothing() -> None:
             session.current()
         assert caught.value.category == "envelope"
     assert len(replay.urls) == 2
+
+
+def test_certificate_parser_failure_ends_the_turn() -> None:
+    session, _ = make_session(V0013, V0013_TLS_KEY)
+    failure = ValueError("certificate cannot be decoded")
+    with (
+        patch.object(_dcap, "load_certificate", side_effect=failure),
+        pytest.raises(VerificationError, match="certificate cannot be decoded") as caught,
+    ):
+        session.current()
+    assert caught.value.__cause__ is failure
+    assert classify_api_error(caught.value) == FINAL_FAILURE
 
 
 def test_rejects_the_previous_router_repository() -> None:

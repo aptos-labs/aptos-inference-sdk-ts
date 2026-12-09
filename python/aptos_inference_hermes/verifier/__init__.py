@@ -24,4 +24,11 @@ def verify_router_document(document: bytes, nonce: bytes, repo: str, now: float)
 
     `now` is the current time in seconds since the epoch. Raises `VerificationError`.
     """
-    return _verify(document, nonce, repo, now)
+    try:
+        return _verify(document, nonce, repo, now)
+    except VerificationError:
+        raise
+    except Exception as error:
+        # Parsing and cryptography libraries can raise their own exceptions. Hermes must
+        # treat a failure inside this offline check as a permanent verification failure.
+        raise VerificationError("encoding", f"cannot verify router attestation: {error}") from error

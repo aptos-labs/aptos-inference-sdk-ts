@@ -5,11 +5,17 @@ on:
     branches: [main]
     paths:
       - "python/**"
+      - "packages/sdk/src/secure-client.ts"
+      - "packages/verifier/src/**"
+      - "packages/verifier/test/corpus/**"
       - ".github/workflows/hermes-plugin.yml"
   push:
     branches: [main]
     paths:
       - "python/**"
+      - "packages/sdk/src/secure-client.ts"
+      - "packages/verifier/src/**"
+      - "packages/verifier/test/corpus/**"
       - ".github/workflows/hermes-plugin.yml"
 
 permissions: {}
