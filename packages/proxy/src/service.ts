@@ -2,9 +2,9 @@
 
 import { execFileSync, type ExecFileSyncOptionsWithStringEncoding } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
-import { dirname, isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 
 export const LABEL = "com.aptoslabs.inference-proxy";
 export const UNIT = "aptos-inference-proxy.service";
@@ -164,6 +164,20 @@ export interface Registration {
   enabled: boolean;
 }
 
+function sameSystemdInstallation(fragment: string, paths: ServicePaths): boolean {
+  if (fragment === paths.definition) return true;
+  // Compare the config roots, since both the unit and the credential directory belong to them.
+  // A symlink to just the unit in a different config root does not identify the same credentials.
+  const configRoot = dirname(paths.directory);
+  const unitSuffix = sep + relative(configRoot, paths.definition);
+  if (!isAbsolute(fragment) || !fragment.endsWith(unitSuffix)) return false;
+  const fragmentRoot = fragment.slice(0, -unitSuffix.length) || sep;
+  const options = { bigint: true, throwIfNoEntry: false } as const;
+  const expected = statSync(configRoot, options);
+  const loaded = statSync(fragmentRoot, options);
+  return expected !== undefined && loaded !== undefined && expected.dev === loaded.dev && expected.ino === loaded.ino;
+}
+
 /** Read the manager before changing files. Only the manager's positive "absent" result is ignored. */
 export function registration(kind: Manager, run: Runner = runCommand, timeoutMs?: number): Registration {
   if (kind === "launchd") {
@@ -191,10 +205,10 @@ export function registration(kind: Manager, run: Runner = runCommand, timeoutMs?
   const unitFile = field("UnitFileState");
   if (!load || !active || unitFile === undefined) throw new ServiceError(`systemctl could not read the state of ${UNIT}`);
   const registered = field("FragmentPath");
-  const expected = servicePaths(kind).definition;
+  const paths = servicePaths(kind);
   if (!registered) throw new ServiceError(`systemctl did not report the installed unit path for ${UNIT}`);
-  if (registered !== expected) {
-    throw new ServiceError(`${UNIT} is registered at ${registered}, but the current configuration expects ${expected}. Run the command with the XDG_CONFIG_HOME used at installation.`);
+  if (!sameSystemdInstallation(registered, paths)) {
+    throw new ServiceError(`${UNIT} is registered at ${registered}, but the current configuration expects ${paths.definition}. Run the command with the XDG_CONFIG_HOME used at installation.`);
   }
   return { started: active !== "inactive" && active !== "failed", enabled: unitFile === "enabled" || unitFile === "enabled-runtime" };
 }

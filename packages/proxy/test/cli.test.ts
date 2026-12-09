@@ -1,5 +1,5 @@
 import { once } from "node:events";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, globalAgent, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir, userInfo } from "node:os";
@@ -410,6 +410,43 @@ it("installs a systemd user service and verifies the registered directory before
   expect(existsSync(join(root, "loaded"))).toBe(false);
   expect(existsSync(directory)).toBe(false);
   expect(existsSync(unit)).toBe(false);
+});
+
+it.each([
+  { linked: "the configuration root", sameInstall: true },
+  { linked: "only the unit file", sameInstall: false },
+])("identifies the registered systemd installation when a second path links to $linked", async ({ sameInstall }) => {
+  Object.defineProperty(process, "platform", { value: "linux" });
+  const config = join(root, "original");
+  const other = join(root, "other");
+  const unitPath = join("systemd", "user", "aptos-inference-proxy.service");
+  const keyPath = join("aptos-inference-proxy", "api-key");
+  mkdirSync(join(config, "systemd", "user"), { recursive: true });
+  mkdirSync(join(config, "aptos-inference-proxy"));
+  writeFileSync(join(config, unitPath), "registered unit");
+  writeFileSync(join(config, keyPath), "original credential");
+  writeFileSync(join(root, "loaded"), "");
+  vi.stubEnv("XDG_CONFIG_HOME", config);
+  serviceManager("systemctl");
+
+  if (sameInstall) {
+    symlinkSync(config, other, "dir");
+  } else {
+    mkdirSync(join(other, "systemd", "user"), { recursive: true });
+    symlinkSync(join(config, unitPath), join(other, unitPath), "file");
+    mkdirSync(join(other, "aptos-inference-proxy"));
+    writeFileSync(join(other, keyPath), "other credential");
+  }
+  vi.stubEnv("XDG_CONFIG_HOME", other);
+  expect(await cli(["service", "uninstall"])).toBe(sameInstall ? 0 : 1);
+  expect(existsSync(join(root, "loaded"))).toBe(!sameInstall);
+  expect(existsSync(join(config, unitPath))).toBe(!sameInstall);
+  expect(existsSync(join(config, keyPath))).toBe(!sameInstall);
+  if (!sameInstall) {
+    expect(managerCalls()).toEqual(["systemctl --user show aptos-inference-proxy.service --property=LoadState,ActiveState,UnitFileState,FragmentPath"]);
+    expect(readFileSync(join(config, keyPath), "utf8")).toBe("original credential");
+    expect(readFileSync(join(other, keyPath), "utf8")).toBe("other credential");
+  }
 });
 
 it("refuses an occupied port without starting a previously unloaded service", async () => {
