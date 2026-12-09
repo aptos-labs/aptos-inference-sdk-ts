@@ -1,3 +1,6 @@
+import { createRequire } from "node:module";
+import { pathToFileURL } from "node:url";
+
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 const created: unknown[] = [];
@@ -34,8 +37,12 @@ afterEach(() => {
   Reflect.deleteProperty(process.versions, "bun");
 });
 
-it("has one export that OpenCode takes as the provider factory", () => {
-  expect(Object.keys(plugin).filter((name) => name.startsWith("create"))).toEqual(["createAptosInference"]);
+it("loads the built provider through the Node entrypoint resolver used by OpenCode", async () => {
+  const require = createRequire(new URL("../package.json", import.meta.url));
+  const entry = require.resolve("@aptos-labs/inference-opencode");
+  const provider = await import(pathToFileURL(entry).href);
+  expect(Object.keys(provider).filter((name) => name.startsWith("create"))).toEqual(["createAptosInference"]);
+  expect(typeof provider.createAptosInference).toBe("function");
 });
 
 it("sends requests through SecureClient and never through the fetch that OpenCode passes", async () => {

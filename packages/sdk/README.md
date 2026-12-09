@@ -115,6 +115,8 @@ await usageMetrics(response);
 
 Use `SecureClient` for direct HTTP access with the same attestation verification. Its `fetch()` method accepts an absolute URL on the request origin, the router for TLS and `relayURL` for EHBP, and establishes a verified session automatically when necessary.
 
+Pass an `AbortSignal` in the fetch options to cancel a request. If the request is waiting for attestation, cancellation ends its wait immediately. Other requests can continue using the same verification.
+
 ```ts
 import { SecureClient } from "@aptos-labs/inference-sdk";
 

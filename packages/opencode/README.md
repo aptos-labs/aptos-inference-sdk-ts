@@ -41,6 +41,7 @@ Add the provider to `opencode.json`. OpenCode installs the package from npm when
         "<vision-model>": {
           "name": "Vision model",
           "attachment": true,
+          "modalities": { "input": ["text", "image"], "output": ["text"] },
           "limit": { "context": 262144, "output": 32768 }
         }
       }
@@ -56,9 +57,9 @@ Add the provider to `opencode.json`. OpenCode installs the package from npm when
 | `share` | `"disabled"` stops OpenCode from uploading sessions to its share service. |
 | `autoupdate` | `false` stops the update check. |
 | `permission.webfetch` | `"deny"` blocks the web fetch tool. That tool sends requests to URLs that the model picks. |
-| `models.<id>.attachment` | `true` lets OpenCode attach images. Set it only on a model that accepts images. |
+| `models.<id>.attachment`, `models.<id>.modalities.input` | For a vision model, enable attachments and include `"image"` in its input modalities so OpenCode forwards image data to the provider. |
 
-The router lists its models at `GET /v1/models`. Use those IDs as the keys of `models`.
+The router lists its models at `GET /v1/models`. Replace `<vision-model>` with the ID of a model that accepts images, then select that model in OpenCode when sending an image.
 
 ## Provider options
 
@@ -78,12 +79,12 @@ The SDK documents these options in [`packages/sdk/README.md`](../sdk/README.md).
 
 ## Transport
 
-OpenCode runs on Bun. Bun does not run the TLS hook that checks the `tls` pin, so the SDK refuses `tls` under Bun. Under Bun the provider uses `ehbp`:
+The OpenCode CLI runs on Bun, where the provider uses `ehbp`. The SDK refuses `tls` on Bun because the runtime skips the hook that checks the TLS pin.
 
 - The provider encrypts each request body to the HPKE key in the attestation. The completion comes back encrypted to the provider.
 - The API key, the request sizes and the usage line travel in normal TLS to the router origin, or to `relayURL` when you set it.
 
-Under Node.js the default is `tls`, which pins the attested certificate.
+The OpenCode Desktop server runs on Node.js. On Node.js the provider defaults to `tls`, which pins the router's attested TLS public key.
 
 ## Notes
 
@@ -101,4 +102,4 @@ OpenCode 1.19.6 on Bun 1.4.5, macOS, with the provider loaded from a local `file
 
 The provider also ran outside OpenCode, as OpenCode calls it, on Node.js 22 with `tls` and on Bun 1.4.5 with `ehbp`. A reply and a stream worked on both, and the `fetch` that OpenCode passes was never called.
 
-Not tested: the install from npm, image attachments, Linux, and forks of OpenCode such as Kilo CLI.
+An offline check used the vision configuration above and OpenCode 1.19.6's message conversion. The provider received the original PNG bytes in the chat request. Live image inference, installation from the public npm registry, Linux, and forks such as Kilo CLI remain untested.

@@ -204,6 +204,60 @@ describe("secure client", () => {
     }
   });
 
+  it("checks an already aborted signal before opening a session and honors RequestInit overrides", async () => {
+    const fetchDocument = vi.fn(fetchThrough);
+    const secure = createTestClient(
+      { enclaveURL: origin, userCacheSecret: "cache-secret" },
+      { ca: certPem, fetchDocument, verify: () => evidence() },
+    );
+    const reason = new Error("cancelled before verification");
+    const url = `${origin}/v1/models`;
+    const request = new Request(url, { signal: AbortSignal.abort(reason) });
+    try {
+      await expect(secure.fetch(request)).rejects.toBe(reason);
+      await expect(secure.fetch(url, { signal: AbortSignal.abort(reason) })).rejects.toBe(reason);
+      expect(fetchDocument).not.toHaveBeenCalled();
+      expect(await (await secure.fetch(request, { signal: null })).text()).toBe("{}");
+    } finally {
+      secure.reset();
+    }
+  });
+
+  it.each(["cold", "expired"])("cancels one caller while sharing verification for a %s session", async (state) => {
+    let now = Date.now();
+    const gate = Promise.withResolvers<void>();
+    const fetchDocument = vi.fn(fetchThrough);
+    const secure = createTestClient(
+      { enclaveURL: origin, userCacheSecret: "cache-secret" },
+      { ca: certPem, fetchDocument, now: () => now, verify: () => ({ ...evidence(), collateralExpiresAt: Math.floor(now / 1000) + 3600 }) },
+    );
+    try {
+      if (state === "expired") {
+        await secure.ready();
+        now += 3_600_000;
+      }
+      fetchDocument.mockClear().mockImplementation(async (url, agent) => {
+        await gate.promise;
+        return fetchThrough(url, agent);
+      });
+      const abort = new AbortController();
+      const cancelledPath = `/v1/cancelled-${state}`;
+      const cancelled = secure.fetch(`${origin}${cancelledPath}`, { signal: abort.signal });
+      const other = secure.ready();
+      abort.abort();
+      await expect(cancelled).rejects.toBe(abort.signal.reason);
+      const later = secure.fetch(`${origin}/v1/models`);
+      gate.resolve();
+      await other;
+      expect(await (await later).text()).toBe("{}");
+      expect(fetchDocument).toHaveBeenCalledTimes(1);
+      expect(seen).not.toContain(cancelledPath);
+    } finally {
+      gate.resolve();
+      secure.reset();
+    }
+  });
+
   it("rejects another origin without contacting the enclave", async () => {
     let calls = 0;
     const secure = createTestClient(
