@@ -415,7 +415,8 @@ jobs:
       # npmjs.com for each package (repo aptos-labs/aptos-inference-sdk-ts,
       # workflow release.yml, environment npm-publish) with Staged Publishing
       # enabled. Maintainers finalize publication in dependency order with 2FA via
-      # `npx --yes pnpm@12.23.0 stage approve` or the npmjs.com web UI.
+      # the npmjs.com account Staged Packages tab or
+      # `pnpm_config_manage_package_manager_versions=false npx --yes pnpm@12.23.0 stage approve`.
       - name: Stage tarballs on npm (OIDC trusted publishing)
         run: |
           set -euo pipefail
@@ -549,11 +550,11 @@ jobs:
           fetch-depth: 0
 
       # Creates `<name>@<version>` git tags and GitHub Releases from CHANGELOG.md
-      # ONLY after the package version is live on npm (HTTP 200), targeting the
-      # exact published commit SHA recorded in its SLSA provenance attestation
-      # (falling back to the version-bump commit on main). Never runs before 2FA
-      # approval on npm; run `workflow_dispatch` after approving a staged release
-      # (or let the next push to main reconcile it automatically).
+      # ONLY after a version is live on npm with a verifiable SLSA v1 provenance
+      # attestation pointing to an ancestor of HEAD. Inspects all attested versions
+      # in the package's npm packument so an older staged version approved after
+      # main moved on is still reconciled, and defers (never guesses a commit) if
+      # provenance cannot be fetched or verified.
       - name: Reconcile GitHub Releases for live npm packages
         env:
           GH_TOKEN: ${{ steps.aptos-labs-bot-auth.outputs.token }}
@@ -583,16 +584,38 @@ jobs:
             return res.status === 0;
           }
 
-          async function resolveProvenanceCommit(npmMeta) {
-            const attUrl = npmMeta && npmMeta.dist && npmMeta.dist.attestations && npmMeta.dist.attestations.url;
-            if (!attUrl) return null;
+          async function fetchExistingReleaseTags() {
+            const tags = new Set();
+            let nextUrl = `${apiBase}/releases?per_page=100`;
+            while (nextUrl) {
+              const res = await fetch(nextUrl, { headers: ghHeaders });
+              if (!res.ok) {
+                throw new Error(
+                  `Unexpected GitHub API status ${res.status} listing releases at ${nextUrl}`,
+                );
+              }
+              const items = await res.json();
+              for (const rel of items) {
+                if (rel && rel.tag_name) tags.add(rel.tag_name);
+              }
+              const link = res.headers.get("link") || "";
+              const nextMatch = link.match(/<([^>]+)>;\s*rel="next"/);
+              nextUrl = nextMatch ? nextMatch[1] : null;
+            }
+            return tags;
+          }
+
+          async function resolveProvenanceCommit(attUrl) {
             const res = await fetch(attUrl);
-            if (!res.ok) return null;
+            if (!res.ok) {
+              return { status: "unavailable", reason: `HTTP ${res.status} fetching ${attUrl}` };
+            }
             const data = await res.json();
             const expectedPrefix = `git+https://github.com/${repo}@`;
             for (const att of data.attestations || []) {
               if (att.predicateType !== "https://slsa.dev/provenance/v1") continue;
-              const payloadB64 = att.bundle && att.bundle.dsseEnvelope && att.bundle.dsseEnvelope.payload;
+              const payloadB64 =
+                att.bundle && att.bundle.dsseEnvelope && att.bundle.dsseEnvelope.payload;
               if (!payloadB64) continue;
               const payload = JSON.parse(Buffer.from(payloadB64, "base64").toString("utf8"));
               const deps =
@@ -605,42 +628,20 @@ jobs:
                   typeof dep.uri === "string" &&
                   dep.uri.startsWith(expectedPrefix) &&
                   dep.digest &&
-                  isAncestorOfHead(dep.digest.gitCommit)
+                  /^[0-9a-f]{40}$/i.test(dep.digest.gitCommit || "")
                 ) {
-                  return dep.digest.gitCommit;
+                  const sha = dep.digest.gitCommit;
+                  if (isAncestorOfHead(sha)) {
+                    return { status: "verified", sha };
+                  }
+                  return { status: "not_ancestor", sha };
                 }
               }
             }
-            return null;
-          }
-
-          function resolveVersionBumpCommit(relDir, version) {
-            const log = execFileSync(
-              "git",
-              ["log", "--format=%H", "--", `${relDir}/package.json`],
-              { encoding: "utf8" },
-            )
-              .trim()
-              .split("\n")
-              .filter(Boolean);
-
-            let bumpSha = null;
-            for (const sha of log) {
-              try {
-                const raw = execFileSync("git", ["show", `${sha}:${relDir}/package.json`], {
-                  encoding: "utf8",
-                  stdio: ["ignore", "pipe", "pipe"],
-                });
-                if (JSON.parse(raw).version === version) {
-                  bumpSha = sha;
-                } else if (bumpSha) {
-                  break;
-                }
-              } catch {
-                if (bumpSha) break;
-              }
-            }
-            return bumpSha;
+            return {
+              status: "unverifiable",
+              reason: `No SLSA v1 provenance commit matching ${expectedPrefix} found at ${attUrl}`,
+            };
           }
 
           function extractChangelogNotes(relDir, version, sha) {
@@ -679,6 +680,9 @@ jobs:
               .map((d) => d.name)
               .sort();
 
+            const existingReleaseTags = await fetchExistingReleaseTags();
+            const deferredErrors = [];
+
             for (const dirName of dirs) {
               const relDir = `packages/${dirName}`;
               const pkgPath = path.join(packagesDir, dirName, "package.json");
@@ -686,75 +690,96 @@ jobs:
               const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
               if (pkg.private || !pkg.name || !pkg.version) continue;
 
-              const tag = `${pkg.name}@${pkg.version}`;
-
-              const existingRel = await fetch(
-                `${apiBase}/releases/tags/${encodeURIComponent(tag)}`,
-                { headers: ghHeaders },
-              );
-              if (existingRel.status === 200) {
-                console.log(`GitHub Release ${tag} already exists; skipping.`);
+              const packumentUrl = `https://registry.npmjs.org/${encodeURIComponent(pkg.name)}`;
+              const packumentRes = await fetch(packumentUrl);
+              if (packumentRes.status === 404) {
+                console.log(`${pkg.name} is not yet published on npm; skipping.`);
                 continue;
               }
-              if (existingRel.status !== 404) {
+              if (!packumentRes.ok) {
                 throw new Error(
-                  `Unexpected GitHub API status ${existingRel.status} checking release ${tag}`,
+                  `Unexpected npm status ${packumentRes.status} for ${packumentUrl}`,
                 );
               }
+              const packument = await packumentRes.json();
+              const versions = Object.entries(packument.versions || {});
 
-              const npmUrl = `https://registry.npmjs.org/${encodeURIComponent(pkg.name)}/${encodeURIComponent(pkg.version)}`;
-              const npmRes = await fetch(npmUrl);
-              if (npmRes.status === 404) {
-                console.log(
-                  `${tag} is not yet live on npm (unpublished or awaiting staged approval); skipping GitHub Release.`,
-                );
-                continue;
-              }
-              if (!npmRes.ok) {
-                throw new Error(`Unexpected npm status ${npmRes.status} for ${npmUrl}`);
-              }
-              const npmMeta = await npmRes.json();
-
-              const targetSha =
-                (await resolveProvenanceCommit(npmMeta)) ||
-                resolveVersionBumpCommit(relDir, pkg.version);
-              if (!targetSha) {
-                throw new Error(`Could not resolve published commit SHA for ${tag}`);
-              }
-
-              const body = extractChangelogNotes(relDir, pkg.version, targetSha);
-              console.log(`Creating GitHub Release ${tag} at ${targetSha}...`);
-              const createRes = await fetch(`${apiBase}/releases`, {
-                method: "POST",
-                headers: {
-                  ...ghHeaders,
-                  "Content-Type": "application/json",
-                },
-                body: JSON.stringify({
-                  tag_name: tag,
-                  target_commitish: targetSha,
-                  name: tag,
-                  body,
-                  prerelease: pkg.version.includes("-"),
-                  generate_release_notes: !body,
-                }),
-              });
-
-              if (createRes.status === 422) {
-                const errText = await createRes.text();
-                if (/already_exists/i.test(errText)) {
-                  console.log(`GitHub Release ${tag} was created concurrently; skipping.`);
+              for (const [version, meta] of versions) {
+                const attUrl =
+                  meta && meta.dist && meta.dist.attestations && meta.dist.attestations.url;
+                if (!attUrl) {
+                  // Historical pre-provenance version; do not retroactively tag.
                   continue;
                 }
-                throw new Error(`Failed to create GitHub Release ${tag} (422): ${errText}`);
+
+                const tag = `${pkg.name}@${version}`;
+                if (existingReleaseTags.has(tag)) {
+                  continue;
+                }
+
+                let resolved;
+                try {
+                  resolved = await resolveProvenanceCommit(attUrl);
+                } catch (err) {
+                  resolved = { status: "unavailable", reason: err.message };
+                }
+
+                if (resolved.status === "not_ancestor") {
+                  console.log(
+                    `Deferring GitHub Release ${tag}: provenance commit ${resolved.sha} is not an ancestor of HEAD.`,
+                  );
+                  continue;
+                }
+                if (resolved.status !== "verified") {
+                  const msg = `Deferring GitHub Release ${tag}: ${resolved.reason}`;
+                  console.error(`::error::${msg}`);
+                  deferredErrors.push(msg);
+                  continue;
+                }
+
+                const targetSha = resolved.sha;
+                const body = extractChangelogNotes(relDir, version, targetSha);
+                console.log(`Creating GitHub Release ${tag} at ${targetSha}...`);
+                const createRes = await fetch(`${apiBase}/releases`, {
+                  method: "POST",
+                  headers: {
+                    ...ghHeaders,
+                    "Content-Type": "application/json",
+                  },
+                  body: JSON.stringify({
+                    tag_name: tag,
+                    target_commitish: targetSha,
+                    name: tag,
+                    body,
+                    prerelease: version.includes("-"),
+                    generate_release_notes: !body,
+                  }),
+                });
+
+                if (createRes.status === 422) {
+                  const errText = await createRes.text();
+                  if (/already_exists/i.test(errText)) {
+                    console.log(`GitHub Release ${tag} was created concurrently; skipping.`);
+                    existingReleaseTags.add(tag);
+                    continue;
+                  }
+                  throw new Error(`Failed to create GitHub Release ${tag} (422): ${errText}`);
+                }
+                if (!createRes.ok) {
+                  const errText = await createRes.text();
+                  throw new Error(
+                    `Failed to create GitHub Release ${tag} (${createRes.status}): ${errText}`,
+                  );
+                }
+                existingReleaseTags.add(tag);
+                console.log(`Created GitHub Release ${tag}.`);
               }
-              if (!createRes.ok) {
-                const errText = await createRes.text();
-                throw new Error(
-                  `Failed to create GitHub Release ${tag} (${createRes.status}): ${errText}`,
-                );
-              }
-              console.log(`Created GitHub Release ${tag}.`);
+            }
+
+            if (deferredErrors.length > 0) {
+              throw new Error(
+                `Deferred ${deferredErrors.length} GitHub Release(s) due to unavailable or unverifiable provenance; retry once provenance is reachable.`,
+              );
             }
           }
 
