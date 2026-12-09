@@ -13,7 +13,9 @@ export interface AptosInferenceSettings {
   /** Accept only these release digests. */
   releaseDigests?: string | readonly string[];
   /** `tls` under Node.js and `ehbp` under Bun by default. Bun cannot check a `tls` pin. */
-  transport?: Transport;
+  aptosTransport?: Transport;
+  /** OpenCode's own transport. The Aptos values are accepted for compatibility with 1.x configurations. */
+  transport?: "http" | "websocket" | Transport;
   /** Origin that receives `ehbp` requests. */
   relayURL?: string;
   /** Provider name. OpenCode passes the provider ID from its configuration. */
@@ -38,7 +40,9 @@ export function createAptosInference(settings: AptosInferenceSettings = {}): Ope
 }
 
 function clientOptions(settings: AptosInferenceSettings): SecureClientOptions {
-  const options: SecureClientOptions = { transport: settings.transport ?? (typeof process.versions.bun === "string" ? "ehbp" : "tls") };
+  const legacyTransport = settings.transport === "tls" || settings.transport === "ehbp" ? settings.transport : undefined;
+  const transport = settings.aptosTransport ?? legacyTransport ?? (typeof process.versions.bun === "string" ? "ehbp" : "tls");
+  const options: SecureClientOptions = { transport };
   if (settings.apiKey !== undefined) options.apiKey = settings.apiKey;
   if (settings.enclaveURL !== undefined) options.enclaveURL = settings.enclaveURL;
   if (settings.configRepo !== undefined) options.configRepo = settings.configRepo;

@@ -69,7 +69,7 @@ it("passes the connection settings to SecureClient", () => {
     enclaveURL: "https://router.example",
     configRepo: "owner/repo@v1",
     releaseDigests: [digest],
-    transport: "ehbp",
+    aptosTransport: "ehbp",
     relayURL: "https://relay.example",
   });
   expect(created).toEqual([
@@ -82,6 +82,18 @@ it("passes the connection settings to SecureClient", () => {
       relayURL: "https://relay.example",
     },
   ]);
+});
+
+it("accepts the old OpenCode 1.x transport option and gives aptosTransport precedence", () => {
+  plugin.createAptosInference({ transport: "ehbp" });
+  plugin.createAptosInference({ transport: "tls", aptosTransport: "ehbp" });
+  expect(created).toEqual([{ transport: "ehbp" }, { transport: "ehbp" }]);
+});
+
+it("keeps OpenCode's connection transport independent of the Aptos transport", () => {
+  plugin.createAptosInference({ transport: "http" });
+  plugin.createAptosInference({ transport: "websocket", aptosTransport: "ehbp" });
+  expect(created).toEqual([{ transport: "tls" }, { transport: "ehbp" }]);
 });
 
 it("uses ehbp under Bun and tls under Node.js", () => {
