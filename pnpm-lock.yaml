@@ -4,6 +4,9 @@ settings:
   autoInstallPeers: true
   excludeLinksFromLockfile: false
 
+overrides:
+  openclaw: '-'
+
 importers:
 
   .:
@@ -14,6 +17,25 @@ importers:
       typescript:
         specifier: 5.9.3
         version: 5.9.3
+
+  packages/openclaw:
+    dependencies:
+      '@aptos-labs/inference-proxy':
+        specifier: workspace:*
+        version: link:../proxy
+      '@aptos-labs/inference-sdk':
+        specifier: workspace:*
+        version: link:../sdk
+    devDependencies:
+      '@types/node':
+        specifier: 24.10.1
+        version: 24.10.1
+      typescript:
+        specifier: 5.9.3
+        version: 5.9.3
+      vitest:
+        specifier: 5.1.0
+        version: 5.1.0(@types/node@24.10.1)(vite@7.3.7(@types/node@24.10.1)(yaml@2.9.1))
 
   packages/opencode:
     dependencies:
