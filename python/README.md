@@ -92,8 +92,10 @@ python -m pip install openai httpx cryptography anyio pytest
 python -m pytest
 ```
 
-The tests start a local HTTPS router with a test CA. They do not connect to the real router. To also run the tests that load the plugin through Hermes, point `HERMES_AGENT_SRC` to a Hermes 1.0.0 source tree and use the Python environment of Hermes:
+The tests start a local HTTPS router with a test CA. They do not connect to the real router. To also run the tests that load the plugin through Hermes, point `HERMES_AGENT_SRC` to a Hermes 1.0.0 source tree and use the Python environment of Hermes. To make that environment, run `uv sync --frozen --no-install-project --group dev` in the Hermes source tree:
 
 ```sh
 HERMES_AGENT_SRC=/path/to/hermes-agent /path/to/hermes-agent/.venv/bin/python -m pytest
 ```
+
+The workflow `.github/workflows/hermes-plugin.yml` runs ruff and the tests for each pull request that changes `python/`. It runs the tests on Python 3.11 to 3.14 with the newest libraries, and with Hermes 1.0.0 and the versions in its `uv.lock`.
