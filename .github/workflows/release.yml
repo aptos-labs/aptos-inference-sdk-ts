@@ -14,9 +14,11 @@ jobs:
     runs-on: ubuntu-latest
     # Scoped per job rather than workflow-wide so a stage-publish job waiting on
     # npm-publish environment approval does not block subsequent Version PR runs.
+    # queue: max preserves pending runs (up to 100) so a follow-up push never
+    # cancels and drops a queued version-bump run.
     concurrency:
       group: ${{ github.workflow }}-version-pr-${{ github.ref }}
-      cancel-in-progress: false
+      queue: max
     permissions:
       contents: read
     outputs:
@@ -380,9 +382,11 @@ jobs:
     needs: [version-pr, build]
     runs-on: ubuntu-latest
     environment: npm-publish
+    # queue: max preserves queued staging runs while an earlier npm-publish
+    # environment approval is still outstanding.
     concurrency:
       group: ${{ github.workflow }}-stage-publish-${{ github.ref }}
-      cancel-in-progress: false
+      queue: max
     permissions:
       contents: read
       id-token: write # Required for npm OIDC trusted publishing + provenance
@@ -410,8 +414,8 @@ jobs:
       # NPM_TOKEN / NODE_AUTH_TOKEN secret). Requires Trusted Publisher config on
       # npmjs.com for each package (repo aptos-labs/aptos-inference-sdk-ts,
       # workflow release.yml, environment npm-publish) with Staged Publishing
-      # enabled. Maintainers finalize publication in dependency order with 2FA
-      # via `pnpm stage approve`.
+      # enabled. Maintainers finalize publication in dependency order with 2FA via
+      # `npx --yes pnpm@12.23.0 stage approve` or the npmjs.com web UI.
       - name: Stage tarballs on npm (OIDC trusted publishing)
         run: |
           set -euo pipefail
@@ -506,6 +510,255 @@ jobs:
               }
             }
           })().catch((err) => {
+            console.error(err);
+            process.exit(1);
+          });
+          EOF
+
+  github-releases:
+    name: Create GitHub Releases for published packages
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.workflow }}-github-releases-${{ github.ref }}
+      queue: max
+    permissions:
+      contents: read
+    steps:
+      - name: Validate trigger ref
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          if [ "$REF" != "refs/heads/main" ]; then
+            echo "::error::Release workflow must run on refs/heads/main (got '$REF')."
+            exit 1
+          fi
+
+      - name: Authenticate as Aptos Labs Bot
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        id: aptos-labs-bot-auth
+        with:
+          app-id: ${{ vars.APTOS_LABS_BOT_APP_ID }}
+          private-key: ${{ secrets.APTOS_LABS_BOT_APP_PRIVATE_KEY }}
+          permission-contents: write
+
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      # Creates `<name>@<version>` git tags and GitHub Releases from CHANGELOG.md
+      # ONLY after the package version is live on npm (HTTP 200), targeting the
+      # exact published commit SHA recorded in its SLSA provenance attestation
+      # (falling back to the version-bump commit on main). Never runs before 2FA
+      # approval on npm; run `workflow_dispatch` after approving a staged release
+      # (or let the next push to main reconcile it automatically).
+      - name: Reconcile GitHub Releases for live npm packages
+        env:
+          GH_TOKEN: ${{ steps.aptos-labs-bot-auth.outputs.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          node <<'EOF'
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const { execFileSync, spawnSync } = require("node:child_process");
+
+          const repo = process.env.GITHUB_REPOSITORY;
+          const token = process.env.GH_TOKEN;
+          const apiBase = `https://api.github.com/repos/${repo}`;
+          const ghHeaders = {
+            Accept: "application/vnd.github+json",
+            Authorization: `Bearer ${token}`,
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "aptos-inference-sdk-ts-release-workflow",
+          };
+
+          function isAncestorOfHead(sha) {
+            if (!/^[0-9a-f]{40}$/i.test(sha || "")) return false;
+            const res = spawnSync("git", ["merge-base", "--is-ancestor", sha, "HEAD"], {
+              stdio: "ignore",
+            });
+            return res.status === 0;
+          }
+
+          async function resolveProvenanceCommit(npmMeta) {
+            const attUrl = npmMeta && npmMeta.dist && npmMeta.dist.attestations && npmMeta.dist.attestations.url;
+            if (!attUrl) return null;
+            const res = await fetch(attUrl);
+            if (!res.ok) return null;
+            const data = await res.json();
+            const expectedPrefix = `git+https://github.com/${repo}@`;
+            for (const att of data.attestations || []) {
+              if (att.predicateType !== "https://slsa.dev/provenance/v1") continue;
+              const payloadB64 = att.bundle && att.bundle.dsseEnvelope && att.bundle.dsseEnvelope.payload;
+              if (!payloadB64) continue;
+              const payload = JSON.parse(Buffer.from(payloadB64, "base64").toString("utf8"));
+              const deps =
+                (payload.predicate &&
+                  payload.predicate.buildDefinition &&
+                  payload.predicate.buildDefinition.resolvedDependencies) ||
+                [];
+              for (const dep of deps) {
+                if (
+                  typeof dep.uri === "string" &&
+                  dep.uri.startsWith(expectedPrefix) &&
+                  dep.digest &&
+                  isAncestorOfHead(dep.digest.gitCommit)
+                ) {
+                  return dep.digest.gitCommit;
+                }
+              }
+            }
+            return null;
+          }
+
+          function resolveVersionBumpCommit(relDir, version) {
+            const log = execFileSync(
+              "git",
+              ["log", "--format=%H", "--", `${relDir}/package.json`],
+              { encoding: "utf8" },
+            )
+              .trim()
+              .split("\n")
+              .filter(Boolean);
+
+            let bumpSha = null;
+            for (const sha of log) {
+              try {
+                const raw = execFileSync("git", ["show", `${sha}:${relDir}/package.json`], {
+                  encoding: "utf8",
+                  stdio: ["ignore", "pipe", "pipe"],
+                });
+                if (JSON.parse(raw).version === version) {
+                  bumpSha = sha;
+                } else if (bumpSha) {
+                  break;
+                }
+              } catch {
+                if (bumpSha) break;
+              }
+            }
+            return bumpSha;
+          }
+
+          function extractChangelogNotes(relDir, version, sha) {
+            let content = "";
+            try {
+              content = execFileSync("git", ["show", `${sha}:${relDir}/CHANGELOG.md`], {
+                encoding: "utf8",
+                stdio: ["ignore", "pipe", "pipe"],
+              });
+            } catch {
+              const localPath = path.resolve(relDir, "CHANGELOG.md");
+              if (fs.existsSync(localPath)) {
+                content = fs.readFileSync(localPath, "utf8");
+              }
+            }
+            if (!content) return "";
+
+            const lines = content.split(/\r?\n/);
+            const heading = `## ${version}`;
+            const start = lines.findIndex((line) => line.trim() === heading);
+            if (start === -1) return "";
+
+            const bodyLines = [];
+            for (let i = start + 1; i < lines.length; i++) {
+              if (/^##\s+/.test(lines[i])) break;
+              bodyLines.push(lines[i]);
+            }
+            return bodyLines.join("\n").trim();
+          }
+
+          async function main() {
+            const packagesDir = path.resolve("packages");
+            const dirs = fs
+              .readdirSync(packagesDir, { withFileTypes: true })
+              .filter((d) => d.isDirectory())
+              .map((d) => d.name)
+              .sort();
+
+            for (const dirName of dirs) {
+              const relDir = `packages/${dirName}`;
+              const pkgPath = path.join(packagesDir, dirName, "package.json");
+              if (!fs.existsSync(pkgPath)) continue;
+              const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+              if (pkg.private || !pkg.name || !pkg.version) continue;
+
+              const tag = `${pkg.name}@${pkg.version}`;
+
+              const existingRel = await fetch(
+                `${apiBase}/releases/tags/${encodeURIComponent(tag)}`,
+                { headers: ghHeaders },
+              );
+              if (existingRel.status === 200) {
+                console.log(`GitHub Release ${tag} already exists; skipping.`);
+                continue;
+              }
+              if (existingRel.status !== 404) {
+                throw new Error(
+                  `Unexpected GitHub API status ${existingRel.status} checking release ${tag}`,
+                );
+              }
+
+              const npmUrl = `https://registry.npmjs.org/${encodeURIComponent(pkg.name)}/${encodeURIComponent(pkg.version)}`;
+              const npmRes = await fetch(npmUrl);
+              if (npmRes.status === 404) {
+                console.log(
+                  `${tag} is not yet live on npm (unpublished or awaiting staged approval); skipping GitHub Release.`,
+                );
+                continue;
+              }
+              if (!npmRes.ok) {
+                throw new Error(`Unexpected npm status ${npmRes.status} for ${npmUrl}`);
+              }
+              const npmMeta = await npmRes.json();
+
+              const targetSha =
+                (await resolveProvenanceCommit(npmMeta)) ||
+                resolveVersionBumpCommit(relDir, pkg.version);
+              if (!targetSha) {
+                throw new Error(`Could not resolve published commit SHA for ${tag}`);
+              }
+
+              const body = extractChangelogNotes(relDir, pkg.version, targetSha);
+              console.log(`Creating GitHub Release ${tag} at ${targetSha}...`);
+              const createRes = await fetch(`${apiBase}/releases`, {
+                method: "POST",
+                headers: {
+                  ...ghHeaders,
+                  "Content-Type": "application/json",
+                },
+                body: JSON.stringify({
+                  tag_name: tag,
+                  target_commitish: targetSha,
+                  name: tag,
+                  body,
+                  prerelease: pkg.version.includes("-"),
+                  generate_release_notes: !body,
+                }),
+              });
+
+              if (createRes.status === 422) {
+                const errText = await createRes.text();
+                if (/already_exists/i.test(errText)) {
+                  console.log(`GitHub Release ${tag} was created concurrently; skipping.`);
+                  continue;
+                }
+                throw new Error(`Failed to create GitHub Release ${tag} (422): ${errText}`);
+              }
+              if (!createRes.ok) {
+                const errText = await createRes.text();
+                throw new Error(
+                  `Failed to create GitHub Release ${tag} (${createRes.status}): ${errText}`,
+                );
+              }
+              console.log(`Created GitHub Release ${tag}.`);
+            }
+          }
+
+          main().catch((err) => {
             console.error(err);
             process.exit(1);
           });
