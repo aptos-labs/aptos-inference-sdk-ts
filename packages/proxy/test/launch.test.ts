@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { LaunchError, planLaunch, TOKEN_VARIABLE } from "../src/launch.js";
 
@@ -25,6 +25,21 @@ const base = {
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 describe("planLaunch", () => {
+  it("filters Windows credential names regardless of their spelling", () => {
+    vi.stubGlobal("process", Object.create(process, { platform: { value: "win32" } }));
+    try {
+      const env = { aptos_Inference_Api_Key: "router-key", anthropic_auth_token: "old-token", Path: "tool-path" };
+      for (const tool of ["claude", "codex"] as const) {
+        const plan = planLaunch(tool, { ...base, env });
+        expect(plan.env).not.toHaveProperty("aptos_Inference_Api_Key");
+        expect(plan.env).not.toHaveProperty("anthropic_auth_token");
+        expect(plan.env.Path).toBe("tool-path");
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("points Claude Code at the proxy and keeps the API key away from it", () => {
     const plan = planLaunch("claude", base);
     expect(plan.command).toBe("claude");

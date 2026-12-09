@@ -148,6 +148,40 @@ it("prints a resume command for a session whose requests failed", async () => {
   expect(printed.at(-1)).toMatch(/^warning: 1 requests from claude failed\. The last error: 503: /);
 });
 
+it("prints the proxy resume command after the tool cancels its first streamed reply", async () => {
+  let closeStream: (() => void) | undefined;
+  vi.spyOn(router, "respond").mockImplementation(() => {
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"Hi"}}]}\n\n'));
+        closeStream = () => controller.close();
+      },
+    });
+    return new Response(stream);
+  });
+  tool("claude", `
+    const body = JSON.stringify({ model: process.env.ANTHROPIC_MODEL, messages: [{ role: "user", content: "Hello" }], stream: true });
+    const headers = { authorization: "Bearer " + process.env.ANTHROPIC_AUTH_TOKEN };
+    fetch(process.env.ANTHROPIC_BASE_URL + "/v1/messages", { method: "POST", headers, body }).then(async (reply) => {
+      const reader = reply.body.pipeThrough(new TextDecoderStream()).getReader();
+      let received = "";
+      while (!received.includes("text_delta")) {
+        const { value, done } = await reader.read();
+        if (done) throw new Error("the stream ended before the text arrived");
+        received += value;
+      }
+      await reader.cancel();
+    });
+  `);
+  try {
+    expect(await cli(["launch", "claude"])).toBe(0);
+    expect(printed.some((line) => line.startsWith("to resume this session through the proxy"))).toBe(true);
+    expect(printed.some((line) => line.startsWith("warning:"))).toBe(false);
+  } finally {
+    closeStream?.();
+  }
+});
+
 it("prints no resume command for a session with no request", async () => {
   tool("claude", "");
   expect(await cli(["launch", "claude"])).toBe(0);

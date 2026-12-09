@@ -165,6 +165,56 @@ describe("responsesToChat", () => {
     });
   });
 
+  it("puts images after all parallel tool replies and before the next message", () => {
+    const image = { type: "input_image", image_url: "data:image/png;base64,AAAA" };
+    const { request } = responsesToChat({
+      model: "m",
+      input: [
+        { type: "function_call", call_id: "a", name: "f", arguments: "{}" },
+        { type: "custom_tool_call", call_id: "b", name: "g", input: "x" },
+        { type: "function_call_output", call_id: "a", output: [image] },
+        { type: "custom_tool_call_output", call_id: "b", output: [{ type: "input_text", text: "ok" }, image] },
+        { role: "assistant", content: "Done." },
+      ],
+    });
+    expect(request.messages.slice(1)).toEqual([
+      { role: "tool", tool_call_id: "a", content: "" },
+      { role: "tool", tool_call_id: "b", content: "ok" },
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "Images returned by tool call a:" }, { type: "image_url", image_url: { url: image.image_url } },
+          { type: "text", text: "Images returned by tool call b:" }, { type: "image_url", image_url: { url: image.image_url } },
+        ],
+      },
+      { role: "assistant", content: "Done." },
+    ]);
+  });
+
+  it.each(["auto", "required"])("limits tool choice to the allowed definitions in %s mode", (mode) => {
+    const choice = { type: "allowed_tools", mode, tools: [
+      { type: "function", namespace: "multi_agent_v1", name: "close_agent" }, { type: "custom", name: "apply_patch" },
+    ] };
+    const base = { model: "m", input: "hi", tools: codexTools };
+    const { request, context } = responsesToChat({ ...base, tool_choice: choice });
+    expect(request.tools?.map((tool) => tool.function.name)).toEqual(["multi_agent_v1__close_agent", "apply_patch"]);
+    expect(request.tool_choice ?? "auto").toBe(mode);
+    const permitted = new ResponseBuilder("m", context);
+    permitted.push({ toolCalls: [{ index: 0, name: "multi_agent_v1__close_agent", arguments: "{}" }], finishReason: "tool_calls" });
+    permitted.finish();
+    expect(permitted.result().output).toMatchObject([{ type: "function_call", namespace: "multi_agent_v1", name: "close_agent" }]);
+    const excluded = new ResponseBuilder("m", context);
+    expect(() => excluded.push({ toolCalls: [{ index: 0, name: "exec_command" }] })).toThrow("outside the allowed_tools");
+  });
+
+  it("rejects invalid or untranslatable allowed_tools selections", () => {
+    const base = { model: "m", input: "hi", tools: codexTools };
+    for (const tools of [[], [{ type: "web_search" }], [{ type: "function", name: "missing" }], [{ type: "function", name: "apply_patch" }]]) {
+      expect(refusal({ ...base, tool_choice: { type: "allowed_tools", mode: "required", tools } }).status).toBe(400);
+    }
+    expect(refusal({ ...base, tool_choice: { type: "allowed_tools", mode: "bad", tools: [codexTools[0]] } }).status).toBe(400);
+  });
+
   it("refuses what it cannot translate", () => {
     expect(refusal({ model: "m", input: "hi", previous_response_id: "resp_1" }).message).toContain("previous_response_id");
     expect(refusal({ model: "m", input: [{ type: "local_shell_call", call_id: "c" }] }).message).toContain("local_shell_call");

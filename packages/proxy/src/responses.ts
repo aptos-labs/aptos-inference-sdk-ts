@@ -5,6 +5,7 @@ import {
   NO_USAGE,
   randomId,
   RequestError,
+  UpstreamError,
   type ChatContentPart,
   type ChatDelta,
   type ChatMessage,
@@ -29,6 +30,8 @@ export interface ResponsesContext {
   tools: Map<string, ToolRef>;
   /** Tool types the router cannot serve. The proxy leaves them out of the request. */
   dropped: string[];
+  /** The translated function names permitted by an explicit allowed_tools choice. */
+  allowedTools?: Set<string>;
 }
 
 const CUSTOM_PARAMETERS: JsonObject = {
@@ -135,6 +138,12 @@ function appendItems(messages: ChatMessage[], items: unknown[]): void {
   // Reasoning opens a new assistant step. Its text goes on the assistant message that follows.
   let reasoning: string | undefined;
   let fresh = false;
+  let images: ChatContentPart[] = [];
+  const flushImages = (): void => {
+    if (images.length === 0) return;
+    messages.push({ role: "user", content: images });
+    images = [];
+  };
   const assistant = (): ChatMessage => {
     const last = messages.at(-1);
     if (!fresh && last?.role === "assistant") return last;
@@ -158,6 +167,8 @@ function appendItems(messages: ChatMessage[], items: unknown[]): void {
   for (const item of items) {
     if (!isObject(item)) throw new RequestError(400, "each input item must be an object");
     const type = typeof item.type === "string" ? item.type : typeof item.role === "string" ? "message" : undefined;
+    // Chat completions requires consecutive replies to parallel calls, including calls that returned images.
+    if (type !== "function_call_output" && type !== "custom_tool_call_output") flushImages();
     if (type === "message") {
       const parts = messageParts(item.content);
       if (item.role === "assistant") {
@@ -185,12 +196,40 @@ function appendItems(messages: ChatMessage[], items: unknown[]): void {
       const id = callId(item);
       other({ role: "tool", tool_call_id: id, content: output.text });
       if (output.images.length > 0) {
-        messages.push({ role: "user", content: [{ type: "text", text: `Images returned by tool call ${id}:` }, ...output.images] });
+        images.push({ type: "text", text: `Images returned by tool call ${id}:` }, ...output.images);
       }
     } else {
       throw new RequestError(400, `input item type ${JSON.stringify(item.type)} is not supported by this endpoint`);
     }
   }
+  flushImages();
+}
+
+function allowedTools(choice: JsonObject, tools: ChatTool[], context: ResponsesContext): ChatTool[] {
+  if ((choice.mode !== "auto" && choice.mode !== "required") || !Array.isArray(choice.tools) || choice.tools.length === 0) {
+    throw new RequestError(400, "allowed_tools needs an auto or required mode and a nonempty tools list");
+  }
+  const names = new Set<string>();
+  for (const tool of choice.tools) {
+    if (
+      !isObject(tool) ||
+      (tool.type !== "function" && tool.type !== "custom") ||
+      typeof tool.name !== "string" ||
+      (tool.namespace !== undefined && typeof tool.namespace !== "string")
+    ) {
+      throw new RequestError(400, "allowed_tools supports only named function and custom tools");
+    }
+    const name = chatName(tool.name, tool.namespace);
+    const ref = context.tools.get(name);
+    if (ref?.kind !== tool.type || ref.name !== tool.name || ref.namespace !== tool.namespace) {
+      throw new RequestError(400, "allowed_tools must refer to tools defined in the request");
+    }
+    names.add(name);
+  }
+  const selected = tools.filter((tool) => names.has(tool.function.name));
+  if (selected.length !== names.size) throw new RequestError(400, "allowed_tools refers to an ambiguous tool name");
+  context.allowedTools = names;
+  return selected;
 }
 
 /** Builds the chat-completions request for a Responses request body. */
@@ -202,7 +241,7 @@ export function responsesToChat(body: unknown): { request: ChatRequest; context:
   }
 
   const context: ResponsesContext = { tools: new Map(), dropped: [] };
-  const tools = chatTools(body.tools, context);
+  let tools = chatTools(body.tools, context);
   const messages: ChatMessage[] = [];
   if (typeof body.instructions === "string" && body.instructions !== "") messages.push({ role: "system", content: body.instructions });
   if (typeof body.input === "string") messages.push({ role: "user", content: body.input });
@@ -218,7 +257,11 @@ export function responsesToChat(body: unknown): { request: ChatRequest; context:
   if (typeof body.temperature === "number") request.temperature = body.temperature;
   if (typeof body.top_p === "number") request.top_p = body.top_p;
 
-  const choice = body.tool_choice;
+  let choice = body.tool_choice;
+  if (isObject(choice) && choice.type === "allowed_tools") {
+    tools = allowedTools(choice, tools, context);
+    choice = choice.mode;
+  }
   if (tools.length > 0 && choice !== "none") {
     request.tools = tools;
     if (choice === "required") request.tool_choice = "required";
@@ -399,6 +442,9 @@ export class ResponseBuilder {
 
   /** Gives the call the next place in the output, so that clients get the places in order. */
   private announce(call: CallItem, events: SseEvent[]): number {
+    if (this.context.allowedTools !== undefined && !this.context.allowedTools.has(call.name)) {
+      throw new UpstreamError("the router returned a tool call outside the allowed_tools selection");
+    }
     const index = this.reserve();
     call.index = index;
     events.push(this.event("response.output_item.added", { output_index: index, item: this.callItem(call, "in_progress", "") }));

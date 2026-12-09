@@ -199,10 +199,11 @@ Claude Code:
 - The model gets a short note in place of a PDF or another binary document, also in a tool result. The note asks it to extract the text with a tool. A document with a text source is sent as text. Images are sent to the model.
 - `cache_control` markers have no effect. The router caches prompt prefixes without them, and the reply reports cached tokens as `cache_read_input_tokens`.
 - Claude Code does not know the context window of the router's models and assumes 1M tokens. When a prompt is longer than the model's window, the router answers with a context length error. Claude Code recognizes that error, compacts the conversation through the proxy and continues. `/compact` also works.
-- Thinking blocks carry an empty signature. Claude Code returns them unchanged, and the proxy sends their text back to the model as reasoning.
+- Thinking blocks carry an empty signature. With `thinking.display` set to `omitted`, the proxy returns an empty thinking block. Only reasoning text returned to the client can be passed back to the model on later turns.
 
 Codex:
 
+- An `allowed_tools` choice can select declared function and custom tools. The proxy returns a 400 error for unsupported selections.
 - Hosted tools such as `web_search` are not sent to the model. `serve` prints one line per tool type that it drops.
 - `previous_response_id` is refused. Codex sends the full conversation in each request, so it does not need it.
 - Reasoning items carry plain reasoning text. The proxy does not produce `encrypted_content`.

@@ -296,7 +296,8 @@ async function launch(values: Values, tool: string | undefined, args: string[]):
   }
   const { command } = plan;
   for (const line of usage.summary()) console.error(line);
-  if (plan.resume !== undefined && usage.requests + usage.failed > 0) {
+  const sawModelRequest = usage.dispatched > 0 || usage.failed > 0;
+  if (plan.resume !== undefined && sawModelRequest) {
     // The tool prints its own resume command. That command does not use the proxy.
     console.error(`to resume this session through the proxy, run: ${resumeCommand(values, tool as Tool, model, plan.resume)}`);
     console.error(`do not resume it with ${command} alone: ${command} then uses your own ${command} configuration, which can send the conversation to another provider`);
@@ -310,7 +311,7 @@ async function launch(values: Values, tool: string | undefined, args: string[]):
   if (usage.failed > 0) {
     console.error(`warning: ${usage.failed} requests from ${command} failed. The last error: ${usage.lastFailure ?? "(none)"}`);
   }
-  if (usage.requests === 0 && usage.refused === 0 && usage.failed === 0) {
+  if (!sawModelRequest && usage.refused === 0) {
     console.error(
       `warning: ${command} sent no model request through the proxy. ` +
         "If it answered you, its requests went to another endpoint: check its settings files for a base URL or provider.",

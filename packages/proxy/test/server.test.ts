@@ -179,6 +179,24 @@ describe("credentials", () => {
 });
 
 describe("POST /v1/messages", () => {
+  it.each([false, true])("honors omitted thinking when stream is %s", async (streaming) => {
+    const { call } = await start(() => streaming
+      ? stream([{ reasoning: "Hidden reasoning." }, { reasoning: "More hidden reasoning." }, { content: "Answer." }])
+      : completion({ reasoning: "Hidden reasoning.", content: "Answer." }));
+    const reply = await call("POST", "/v1/messages", { ...HELLO, stream: streaming, thinking: { type: "adaptive", display: "omitted" } });
+    expect(reply.status).toBe(200);
+    expect(reply.text).not.toContain("reasoning.");
+    if (streaming) {
+      const deltas = events(reply.text).filter(({ event }) => event === "content_block_delta");
+      expect(deltas.map(({ data }) => data.delta)).toEqual([
+        { type: "thinking_delta", thinking: "" },
+        { type: "signature_delta", signature: "" },
+        { type: "text_delta", text: "Answer." },
+      ]);
+    } else {
+      expect(JSON.parse(reply.text).content).toEqual([{ type: "thinking", thinking: "", signature: "" }, { type: "text", text: "Answer." }]);
+    }
+  });
   it("translates a request and its reply", async () => {
     const usage = new UsageTally();
     const { call, calls } = await start(() => completion({ content: "Hi", reasoning: "Greet." }), { usage });
@@ -433,9 +451,9 @@ describe("OpenAI routes that need no translation", () => {
     const { call, calls } = await start((entry) => (entry.url.endsWith("/models") ? json({ data: [{ id: "glm-5.3" }] }) : json({ error: "no" }, 503)), { usage });
     expect(JSON.parse((await call("GET", "/v1/models")).text)).toEqual({ data: [{ id: "glm-5.3" }] });
     expect(calls[0]).toMatchObject({ url: `${BASE}/models`, method: "GET" });
-    expect(usage.failed).toBe(0);
+    expect([usage.dispatched, usage.failed]).toEqual([0, 0]);
     expect((await call("POST", "/v1/completions", { model: "m", prompt: "x" })).status).toBe(503);
-    expect([usage.failed, usage.lastFailure]).toEqual([1, "503: the router answered POST /v1/completions with an error"]);
+    expect([usage.dispatched, usage.failed, usage.lastFailure]).toEqual([1, 1, "503: the router answered POST /v1/completions with an error"]);
   });
 
   it("breaks off its reply when the router's reply breaks off", async () => {
