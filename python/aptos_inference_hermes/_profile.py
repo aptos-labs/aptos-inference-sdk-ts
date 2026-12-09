@@ -119,7 +119,11 @@ class AptosProfile(ProviderProfile):
         return CONTEXT_WINDOW
 
     def default_vision_model(self) -> str | None:
-        configured = get_secret_str(VISION_MODEL_ENV).strip()
+        try:
+            configured = get_secret_str(VISION_MODEL_ENV).strip()
+        except UnscopedSecretError:
+            # Multiplex discovery can run before Hermes selects a profile.
+            return None
         if configured:
             return configured
         try:

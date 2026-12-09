@@ -360,12 +360,14 @@ def test_unbound_gateway_can_register_without_using_launch_settings(
     from agent.secret_scope import reset_multiplex_context, set_multiplex_context
 
     monkeypatch.setenv(plugin.config.BASE_URL_ENV, "https://launch.example/v1")
+    monkeypatch.setenv(plugin.config.VISION_MODEL_ENV, "launch-profile-only")
     build_profile = sys.modules[type(plugin.profile).__module__].build_profile
     token = set_multiplex_context(True)
     try:
         profile = build_profile()
         assert profile.base_url == DEFAULT_BASE_URL
         assert profile.hostnames == (DEFAULT_BASE_URL.split("/")[2],)
+        assert profile.default_vision_model() is None
         with pytest.raises(plugin.errors.ConfigError, match="active Hermes profile"):
             profile.create_client(api_key="key")
     finally:
