@@ -40,7 +40,6 @@ it("has one export that OpenCode takes as the provider factory", () => {
 
 it("sends requests through SecureClient and never through the fetch that OpenCode passes", async () => {
   const foreign = vi.fn();
-  // OpenCode passes these keys, among them a fetch that sends through the plain fetch of the runtime.
   const options = { name: "aptos", apiKey: "router-key", headers: { "x-extra": "1" }, fetch: foreign };
   const model = plugin.createAptosInference(options).languageModel("glm-5.3");
   expect(model.specificationVersion).toBe("v3");
