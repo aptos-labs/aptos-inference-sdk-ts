@@ -449,7 +449,7 @@ it("checks manager state and listener identity before reporting a healthy servic
   expect(JSON.stringify(requests)).not.toContain("fixture-local-token");
 });
 
-it("preserves the files when the manager cannot stop the service", async () => {
+it.each(["install", "uninstall"])("preserves the running service when the manager rejects the stop during %s", async (action) => {
   Object.defineProperty(process, "platform", { value: "darwin" });
   const home = join(root, "home", "Library");
   const directory = join(home, "Application Support", "aptos-inference-proxy");
@@ -462,8 +462,10 @@ it("preserves the files when the manager cannot stop the service", async () => {
   writeFileSync(join(root, "loaded"), "");
   serviceManager("launchctl", "", 'if (args.includes("bootout")) { console.error("Operation not permitted"); process.exit(1); }');
 
-  expect(await cli(["service", "uninstall"])).toBe(1);
+  expect(await cli(["service", action])).toBe(1);
   expect(printed.at(-1)).toContain("Operation not permitted");
+  expect(existsSync(join(root, "loaded"))).toBe(true);
+  expect(managerCalls().some((call) => call.includes(" bootstrap "))).toBe(false);
   expect(readFileSync(plist, "utf8")).toBe("existing definition");
   expect(readFileSync(join(directory, "api-key"), "utf8")).toBe("existing-key");
 });
@@ -583,6 +585,78 @@ it.each(["missing", "malformed"])("repairs %s settings on the running service's 
     const reply = await fetch(`http://127.0.0.1:${port}/v1/models`, { headers: { authorization: "Bearer existing-token" } });
     expect(reply.status).toBe(200);
     expect(await reply.json()).toEqual({ data: [{ id: "glm-5.3" }] });
+  } finally {
+    vi.doUnmock("../src/service.js");
+  }
+});
+
+it.each([true, false])("recovers an accepted bootout after the first removal deadline (eventual removal: %s)", async (removed) => {
+  Object.defineProperty(process, "platform", { value: "darwin" });
+  const home = join(root, "home", "Library");
+  const directory = join(home, "Application Support", "aptos-inference-proxy");
+  const agents = join(home, "LaunchAgents");
+  const plist = join(agents, "com.aptoslabs.inference-proxy.plist");
+  mkdirSync(directory, { recursive: true });
+  mkdirSync(agents, { recursive: true });
+  const loaded = join(root, "loaded");
+  const token = join(directory, "token");
+  const key = join(directory, "api-key");
+  writeFileSync(loaded, "");
+  writeFileSync(plist, "original definition");
+  writeFileSync(key, "original-key");
+  writeFileSync(token, "original-token");
+  const original = fakeService(0, token);
+  await once(original, "listening");
+  const { port } = original.address() as AddressInfo;
+  writeFileSync(join(directory, "service.json"), JSON.stringify({ port, signedProbe: true }));
+
+  // bootout succeeds, but launchd continues to report the old job while it terminates.
+  serviceManager("launchctl", "state = running", 'if (args[0] === "bootout") process.exit(0);');
+  let waits = 0;
+  const restoredReplies: number[] = [];
+  vi.doMock("../src/service.js", async (importOriginal) => {
+    const actual = await importOriginal<typeof import("../src/service.js")>();
+    const wait = (run = actual.runCommand) => {
+      waits++;
+      let clock = 0;
+      actual.waitForLaunchdRemoval(run, () => {
+        clock += removed && waits === 2 ? 250 : actual.LAUNCHD_REMOVAL_TIMEOUT_MS;
+        if (removed && waits === 2) {
+          rmSync(loaded);
+          original.close();
+        }
+      }, () => clock);
+    };
+    return {
+      ...actual,
+      waitForLaunchdRemoval: wait,
+      stop: (kind: "launchd") => actual.stop(kind, actual.runCommand, wait),
+      load(...args: Parameters<typeof actual.load>) {
+        actual.load(...args);
+        expect(readFileSync(plist, "utf8")).toBe("original definition");
+        expect(readFileSync(key, "utf8")).toBe("original-key");
+        const restored = fakeService(port, token);
+        restored.on("request", (_req, res) => res.once("finish", () => restoredReplies.push(res.statusCode)));
+      },
+    };
+  });
+  try {
+    expect(await cli(["service", "install", "--port", String(port)])).toBe(1);
+    expect(waits).toBe(2);
+    expect(managerCalls().filter((call) => call.includes(" bootout "))).toHaveLength(1);
+    expect(managerCalls().filter((call) => call.includes(" bootstrap "))).toHaveLength(removed ? 1 : 0);
+    expect(printed.at(-1)).toContain("accepted bootout");
+    expect(restoredReplies).toEqual(removed ? [200] : []);
+    const staged = readdirSync(directory).filter((name) => name.startsWith(".aptos-proxy-stage-"));
+    if (removed) {
+      expect(staged).toEqual([]);
+      expect(printed.at(-1)).toContain("previous service was restored");
+    } else {
+      expect(printed.at(-1)).toContain("restoring the previous service also failed");
+      expect(staged.some((name) => readFileSync(join(directory, name, "previous"), "utf8") === "original-key")).toBe(true);
+    }
+    expect(readFileSync(plist, "utf8")).toBe("original definition");
+    expect(readFileSync(key, "utf8")).toBe("original-key");
   } finally {
     vi.doUnmock("../src/service.js");
   }

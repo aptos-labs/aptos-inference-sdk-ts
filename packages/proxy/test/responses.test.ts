@@ -154,6 +154,10 @@ describe("responsesToChat", () => {
     });
     const named = responsesToChat({ ...base, tool_choice: { type: "function", name: "close_agent", namespace: "multi_agent_v1" } });
     expect(named.request.tool_choice).toEqual({ type: "function", function: { name: "multi_agent_v1__close_agent" } });
+    const custom = responsesToChat({ ...base, tool_choice: { type: "custom", name: "apply_patch" } });
+    expect(custom.request.tool_choice).toEqual({ type: "function", function: { name: "apply_patch" } });
+    expect(() => new ResponseBuilder("m", custom.context).push({ toolCalls: [{ index: 0, name: "exec_command" }] }))
+      .toThrow("outside the requested tool selection");
     expect(responsesToChat({ ...base, tool_choice: "none" }).request.tools).toBeUndefined();
     expect(responsesToChat({ ...base, reasoning: { effort: "minimal" } }).request.reasoning_effort).toBe("low");
     expect(responsesToChat({ ...base, reasoning: { effort: "none" } }).request.reasoning_effort).toBe("none");
@@ -204,7 +208,7 @@ describe("responsesToChat", () => {
     permitted.finish();
     expect(permitted.result().output).toMatchObject([{ type: "function_call", namespace: "multi_agent_v1", name: "close_agent" }]);
     const excluded = new ResponseBuilder("m", context);
-    expect(() => excluded.push({ toolCalls: [{ index: 0, name: "exec_command" }] })).toThrow("outside the allowed_tools");
+    expect(() => excluded.push({ toolCalls: [{ index: 0, name: "exec_command" }] })).toThrow("outside the requested tool selection");
   });
 
   it("rejects invalid or untranslatable allowed_tools selections", () => {
@@ -213,6 +217,47 @@ describe("responsesToChat", () => {
       expect(refusal({ ...base, tool_choice: { type: "allowed_tools", mode: "required", tools } }).status).toBe(400);
     }
     expect(refusal({ ...base, tool_choice: { type: "allowed_tools", mode: "bad", tools: [codexTools[0]] } }).status).toBe(400);
+  });
+
+  it("selects a namespaced custom tool and replays its output under the same chat function name", () => {
+    const choice = { type: "custom", name: "patch", namespace: "editor" };
+    const base = { model: "m", input: "hi", tools: [{ type: "namespace", name: "editor", tools: [{ type: "custom", name: "patch" }] }] };
+    const { request, context } = responsesToChat({ ...base, tool_choice: choice });
+    expect(request.tool_choice).toEqual({ type: "function", function: { name: "editor__patch" } });
+    expect(request.tools?.map((tool) => tool.function.name)).toEqual(["editor__patch"]);
+    expect(responsesToChat({ ...base, tool_choice: { type: "allowed_tools", mode: "required", tools: [choice] } }).request.tool_choice)
+      .toBe("required");
+    const builder = new ResponseBuilder("m", context);
+    builder.push({ toolCalls: [{ index: 0, id: "c", name: "editor__patch", arguments: '{"input":"an edit"}' }], finishReason: "tool_calls" });
+    builder.finish();
+    const input = [...builder.result().output as unknown[], { type: "custom_tool_call_output", call_id: "c", output: "ok" }];
+    expect(responsesToChat({ ...base, input }).request.messages).toMatchObject([
+      { role: "assistant", tool_calls: [{ id: "c", function: { name: "editor__patch", arguments: '{"input":"an edit"}' } }] },
+      { role: "tool", tool_call_id: "c", content: "ok" },
+    ]);
+  });
+
+  it("refuses tool definitions that would map different tools to the same function name", () => {
+    const tools = [
+      { type: "function", name: "editor__patch" },
+      { type: "namespace", name: "editor", tools: [{ type: "custom", name: "patch" }] },
+    ];
+    expect(refusal({ model: "m", input: "hi", tools }).status).toBe(400);
+  });
+
+  it("rejects unsupported forced choices even when no tools can be translated", () => {
+    const hosted = { type: "web_search" };
+    const local = { type: "function", name: "read" };
+    for (const tools of [[hosted], [hosted, local], []]) {
+      expect(refusal({ model: "m", input: "hi", tools, tool_choice: hosted }).status).toBe(400);
+    }
+    for (const tools of [[], [hosted]]) {
+      expect(refusal({ model: "m", input: "hi", tools, tool_choice: "required" }).status).toBe(400);
+    }
+    const base = { model: "m", input: "hi", tools: [hosted, local] };
+    expect(refusal({ ...base, tool_choice: { type: "function", name: "missing" } }).status).toBe(400);
+    expect(refusal({ ...base, tool_choice: { type: "custom", name: "read" } }).status).toBe(400);
+    expect(responsesToChat({ ...base, tool_choice: "auto" }).request.tools?.map((tool) => tool.function.name)).toEqual(["read"]);
   });
 
   it("refuses what it cannot translate", () => {
@@ -313,20 +358,29 @@ describe("ResponseBuilder", () => {
     });
   });
 
-  it("marks the calls of a reply cut by the token limit as incomplete", () => {
+  it("keeps output-limited calls in the incomplete response without signaling dispatch", () => {
     const builder = new ResponseBuilder("m", context());
     builder.push({ content: "I will edit." });
-    builder.push({ toolCalls: [{ index: 0, id: "a", name: "exec_command", arguments: '{"cmd":"ec' }] });
+    builder.push({ toolCalls: [{ index: 0, id: "a", name: "exec_command", arguments: '{"cmd":"echo"}' }] });
     builder.push({ toolCalls: [{ index: 1, id: "b", name: "apply_patch", arguments: '{"input":"*** Be' }], finishReason: "length" });
-    const done = builder.finish().filter((event) => event.event === "response.output_item.done");
+    const final = builder.finish();
     const calls = [
       { type: "function_call", call_id: "a", status: "incomplete" },
       { type: "custom_tool_call", call_id: "b", status: "incomplete" },
     ];
-    // A client must not run these calls. It learns that before the response ends.
-    expect(done.map((event) => event.data.item)).toMatchObject(calls);
+    // Even a call with syntactically complete arguments must not be dispatched.
+    expect(final.map((event) => event.event)).toEqual(["response.incomplete"]);
+    expect(final[0]?.data.response).toEqual(builder.result());
     // The message was finished when the first call began.
     expect(builder.result().output).toMatchObject([{ type: "message", status: "completed" }, ...calls]);
+  });
+
+  it("ends an incomplete forced call even if the router never sent its name", () => {
+    const { context } = responsesToChat({ model: "m", input: "hi", tools: codexTools, tool_choice: { type: "function", name: "exec_command" } });
+    const builder = new ResponseBuilder("m", context);
+    expect(builder.push({ toolCalls: [{ index: 0, id: "a", arguments: "{" }], finishReason: "length" })).toEqual([]);
+    expect(builder.finish().map((event) => event.event)).toEqual(["response.incomplete"]);
+    expect(builder.result().output).toMatchObject([{ call_id: "a", arguments: "{", status: "incomplete" }]);
   });
 
   it("numbers the output items in the order it announces them", () => {

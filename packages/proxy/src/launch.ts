@@ -166,7 +166,62 @@ function codexResume(args: readonly string[]): string[] | undefined {
   return [...modelArguments(args, "-m"), "resume", ...(exec ? ["--include-non-interactive"] : [])];
 }
 
+function checkCodexOverride(override: string): void {
+  const equal = override.indexOf("=");
+  if (equal < 0) return; // Codex reports a malformed override.
+  const [key, provider] = override.slice(0, equal).trim().split(".");
+  if (key === "model_provider" && !/^(?:aptos|"aptos"|'aptos')$/.test(override.slice(equal + 1).trim())) {
+    throw new LaunchError("launch selects the aptos provider for Codex: remove the model_provider override");
+  }
+  if (key === "model_providers" && (provider === undefined || provider === "aptos")) {
+    throw new LaunchError("launch configures the aptos provider for Codex: remove the provider override");
+  }
+}
+
+// Codex 0.166.0 accepts config flags on either side of its subcommand. A subcommand name can
+// also be a prompt or an option value, so recognize it only in the top-level argument list.
+const CODEX_COMMANDS = new Set([
+  "exec", "e", "review", "resume", "fork", "login", "logout", "mcp", "plugin", "app-server", "remote-control",
+  "completion", "update", "doctor", "sandbox", "debug", "apply", "a", "archive", "delete", "migrate-rollouts", "migrate-nfs-db",
+  "unarchive", "exec-server", "features", "help",
+]);
+const CODEX_ROOT_VALUE_OPTIONS = new Set(["--model", "-m", "--profile", "-p", "--sandbox", "-s", "--cd", "-C", "--add-dir", "--ask-for-approval", "-a"]);
+
+function checkCodexRoutes(args: readonly string[]): void {
+  let command: string | undefined;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === "--") return;
+    const flag = arg.split("=", 1)[0];
+    if (flag === "--remote" || flag === "--remote-auth-token-env" || flag === "--oss" || flag === "--local-provider") {
+      throw new LaunchError(`launch connects Codex to the local proxy: remove ${flag}`);
+    }
+    if (arg === "-c" || arg === "--config") {
+      checkCodexOverride(args[++i] ?? "");
+    } else if (arg.startsWith("--config=")) {
+      checkCodexOverride(arg.slice("--config=".length));
+    } else if (arg.startsWith("-c")) {
+      checkCodexOverride(arg.slice(2).replace(/^=/, ""));
+    } else if (arg === "--enable" || arg === "--disable" || (command === undefined && CODEX_ROOT_VALUE_OPTIONS.has(arg))) {
+      i++;
+    } else if (command === undefined && (arg === "--image" || arg === "-i")) {
+      // With a separate value, clap consumes all following filenames up to the next option.
+      while (args[i + 1] !== undefined && !args[i + 1]!.startsWith("-")) i++;
+    } else if (command === undefined && ["cloud", "cloud-tasks", "queue", "agents", "app"].includes(arg)) {
+      throw new LaunchError(`codex ${arg} hands off the session outside the proxy: start a local Codex session through launch`);
+    } else if (command === undefined && CODEX_COMMANDS.has(arg)) {
+      command = arg;
+    } else if ((command === "debug" || command === "debug app-server") && !arg.startsWith("-")) {
+      command += ` ${arg}`;
+      if (command === "debug app-server send-message-v2") {
+        throw new LaunchError("the Codex app-server diagnostic sends its prompt without the launch provider");
+      }
+    }
+  }
+}
+
 function codex(options: LaunchOptions): LaunchPlan {
+  checkCodexRoutes(options.args);
   const provider =
     `{ name = "Aptos confidential inference", base_url = ${JSON.stringify(`${options.origin}/v1`)}, ` +
     `env_key = "${TOKEN_VARIABLE}", wire_api = "responses" }`;

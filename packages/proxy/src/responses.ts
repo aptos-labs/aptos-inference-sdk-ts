@@ -30,7 +30,7 @@ export interface ResponsesContext {
   tools: Map<string, ToolRef>;
   /** Tool types the router cannot serve. The proxy leaves them out of the request. */
   dropped: string[];
-  /** The translated function names permitted by an explicit allowed_tools choice. */
+  /** The translated function names permitted by an explicit tool selection. */
   allowedTools?: Set<string>;
 }
 
@@ -62,6 +62,7 @@ function chatTools(tools: unknown, context: ResponsesContext): ChatTool[] {
     const ref: ToolRef = { kind: tool.type === "custom" ? "custom" : "function", name: tool.name };
     if (namespace !== undefined) ref.namespace = namespace;
     const name = chatName(tool.name, namespace);
+    if (context.tools.has(name)) throw new RequestError(400, "multiple tool definitions map to the same chat function name");
     const fn: ChatTool["function"] = { name };
     if (ref.kind === "custom") {
       fn.description = customDescription(tool);
@@ -79,7 +80,7 @@ function chatTools(tools: unknown, context: ResponsesContext): ChatTool[] {
       add(tool);
     } else if (tool.type === "namespace" && typeof tool.name === "string" && Array.isArray(tool.tools)) {
       for (const nested of tool.tools) {
-        if (isObject(nested) && nested.type === "function") add(nested, tool.name);
+        if (isObject(nested) && (nested.type === "function" || nested.type === "custom")) add(nested, tool.name);
         else context.dropped.push(`${tool.name}/${isObject(nested) ? String(nested.type) : "unknown"}`);
       }
     } else {
@@ -205,29 +206,29 @@ function appendItems(messages: ChatMessage[], items: unknown[]): void {
   flushImages();
 }
 
+function selectedToolName(tool: unknown, context: ResponsesContext, field: string): string {
+  if (
+    !isObject(tool) ||
+    (tool.type !== "function" && tool.type !== "custom") ||
+    typeof tool.name !== "string" ||
+    (tool.namespace !== undefined && typeof tool.namespace !== "string")
+  ) {
+    throw new RequestError(400, `${field} supports only named function and custom tools`);
+  }
+  const name = chatName(tool.name, tool.namespace);
+  const ref = context.tools.get(name);
+  if (ref?.kind !== tool.type || ref.name !== tool.name || ref.namespace !== tool.namespace) {
+    throw new RequestError(400, `${field} must refer to tools defined in the request`);
+  }
+  return name;
+}
+
 function allowedTools(choice: JsonObject, tools: ChatTool[], context: ResponsesContext): ChatTool[] {
   if ((choice.mode !== "auto" && choice.mode !== "required") || !Array.isArray(choice.tools) || choice.tools.length === 0) {
     throw new RequestError(400, "allowed_tools needs an auto or required mode and a nonempty tools list");
   }
-  const names = new Set<string>();
-  for (const tool of choice.tools) {
-    if (
-      !isObject(tool) ||
-      (tool.type !== "function" && tool.type !== "custom") ||
-      typeof tool.name !== "string" ||
-      (tool.namespace !== undefined && typeof tool.namespace !== "string")
-    ) {
-      throw new RequestError(400, "allowed_tools supports only named function and custom tools");
-    }
-    const name = chatName(tool.name, tool.namespace);
-    const ref = context.tools.get(name);
-    if (ref?.kind !== tool.type || ref.name !== tool.name || ref.namespace !== tool.namespace) {
-      throw new RequestError(400, "allowed_tools must refer to tools defined in the request");
-    }
-    names.add(name);
-  }
+  const names = new Set(choice.tools.map((tool) => selectedToolName(tool, context, "allowed_tools")));
   const selected = tools.filter((tool) => names.has(tool.function.name));
-  if (selected.length !== names.size) throw new RequestError(400, "allowed_tools refers to an ambiguous tool name");
   context.allowedTools = names;
   return selected;
 }
@@ -262,13 +263,18 @@ export function responsesToChat(body: unknown): { request: ChatRequest; context:
     tools = allowedTools(choice, tools, context);
     choice = choice.mode;
   }
+  if (isObject(choice)) {
+    const name = selectedToolName(choice, context, "tool_choice");
+    context.allowedTools = new Set([name]);
+    request.tool_choice = { type: "function", function: { name } };
+  } else if (choice === "required") {
+    if (tools.length === 0) throw new RequestError(400, "tool_choice required needs at least one supported tool");
+    request.tool_choice = "required";
+  } else if (choice != null && choice !== "auto" && choice !== "none") {
+    throw new RequestError(400, "unsupported tool_choice");
+  }
   if (tools.length > 0 && choice !== "none") {
     request.tools = tools;
-    if (choice === "required") request.tool_choice = "required";
-    if (isObject(choice) && (choice.type === "function" || choice.type === "custom") && typeof choice.name === "string") {
-      const name = chatName(choice.name, typeof choice.namespace === "string" ? choice.namespace : undefined);
-      request.tool_choice = { type: "function", function: { name } };
-    }
     if (body.parallel_tool_calls === false) request.parallel_tool_calls = false;
   }
 
@@ -403,10 +409,15 @@ export class ResponseBuilder {
     this.closeReasoning(events);
     this.closeMessage(events, status);
     for (const call of this.calls.values()) {
-      const index = call.index ?? this.announce(call, events);
+      // A cutoff can arrive before the router names the tool. Preserve its partial
+      // arguments in the response without announcing it for dispatch.
+      const index = call.index ?? (status === "incomplete" ? this.reserve() : this.announce(call, events));
       const where = { item_id: call.id, output_index: index };
       const item = this.callItem(call, status, call.args);
       this.output[index] = item;
+      // Codex dispatches output_item.done immediately, before it sees response.incomplete.
+      // Keep partial calls in the terminal response without signaling that they are ready.
+      if (status === "incomplete") continue;
       if (this.isCustom(call)) {
         events.push(this.event("response.custom_tool_call_input.delta", { ...where, delta: item.input }));
         events.push(this.event("response.custom_tool_call_input.done", { ...where, input: item.input }));
@@ -443,7 +454,7 @@ export class ResponseBuilder {
   /** Gives the call the next place in the output, so that clients get the places in order. */
   private announce(call: CallItem, events: SseEvent[]): number {
     if (this.context.allowedTools !== undefined && !this.context.allowedTools.has(call.name)) {
-      throw new UpstreamError("the router returned a tool call outside the allowed_tools selection");
+      throw new UpstreamError("the router returned a tool call outside the requested tool selection");
     }
     const index = this.reserve();
     call.index = index;
@@ -457,12 +468,11 @@ export class ResponseBuilder {
 
   private callItem(call: CallItem, status: string, args: string): JsonObject {
     const ref = this.context.tools.get(call.name);
-    if (ref?.kind === "custom") {
-      return { type: "custom_tool_call", id: call.id, call_id: call.callId, name: ref.name, input: customInput(args), status };
-    }
-    const item: JsonObject = { type: "function_call", id: call.id, call_id: call.callId, name: ref?.name ?? call.name, arguments: args, status };
+    const item: JsonObject = { id: call.id, call_id: call.callId, name: ref?.name ?? call.name, status };
     if (ref?.namespace !== undefined) item.namespace = ref.namespace;
-    return item;
+    return ref?.kind === "custom"
+      ? { ...item, type: "custom_tool_call", input: customInput(args) }
+      : { ...item, type: "function_call", arguments: args };
   }
 
   private closeReasoning(events: SseEvent[]): void {

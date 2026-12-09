@@ -21,6 +21,7 @@ import {
   enable,
   forget,
   launchdPlist,
+  LaunchdRemovalPending,
   lingers,
   load,
   makePrivateDirectory,
@@ -37,6 +38,7 @@ import {
   systemdUnit,
   UNIT,
   unload,
+  waitForLaunchdRemoval,
   writePrivate,
   type Manager,
   type ServicePaths,
@@ -430,9 +432,13 @@ async function serviceInstall(values: Values): Promise<number> {
     if (!kept) files.add(paths.token, `${token}\n`);
     files.add(paths.settings, `${JSON.stringify({ port, signedProbe: true })}\n`);
     files.add(paths.definition, replacement);
-    if (prior.started) stop(kind);
+    let previousStopped = false;
     let startAttempted = false;
     try {
+      if (prior.started) {
+        stop(kind);
+        previousStopped = true;
+      }
       if (!(await portIsFree(port))) throw busy();
       files.apply();
       startAttempted = true;
@@ -441,10 +447,21 @@ async function serviceInstall(values: Values): Promise<number> {
       if (!prior.enabled) enable(kind, true);
       installed = true;
     } catch (error) {
+      const removalPending = error instanceof LaunchdRemovalPending;
+      // A rejected stop leaves the old job alone. An accepted bootout must be recovered even after a timeout.
+      if (prior.started && !previousStopped && !removalPending) throw error;
       try {
+        if (removalPending) waitForLaunchdRemoval();
         if (startAttempted) {
           const current = registration(kind);
-          if (current.started) stop(kind);
+          if (current.started) {
+            try {
+              stop(kind);
+            } catch (stopError) {
+              if (!(stopError instanceof LaunchdRemovalPending)) throw stopError;
+              waitForLaunchdRemoval();
+            }
+          }
           if (!prior.enabled && current.enabled) enable(kind, false);
         }
         files.restore();
@@ -462,7 +479,8 @@ async function serviceInstall(values: Values): Promise<number> {
         keepBackups = true;
         throw new ServiceError(`install failed (${String(error)}); restoring the previous service also failed (${String(rollbackError)}). Staged files remain beside the service files. ${logHint(kind, paths)}`);
       }
-      throw new ServiceError(`${error instanceof Error ? error.message : String(error)}. ${logHint(kind, paths)}`);
+      const restored = removalPending ? " The previous service was restored." : "";
+      throw new ServiceError(`${error instanceof Error ? error.message : String(error)}.${restored} ${logHint(kind, paths)}`);
     }
   } finally {
     if (!keepBackups) {
