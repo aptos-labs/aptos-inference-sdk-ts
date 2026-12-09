@@ -14,6 +14,7 @@ from aptos_inference_hermes._client import (
     HERMES_TIMEOUT,
     AttestedAsyncOpenAI,
     AttestedOpenAI,
+    _naming_the_check,
     async_client_from,
     build_client,
     create_client,
@@ -21,10 +22,16 @@ from aptos_inference_hermes._client import (
     list_models,
     session_for,
 )
-from aptos_inference_hermes._errors import ConfigError
+from aptos_inference_hermes._errors import (
+    ConfigError,
+    PinMismatchError,
+    ReleaseNotPinnedError,
+    check_failure,
+)
 from aptos_inference_hermes._session import RouterSession
 from aptos_inference_hermes._transport import AsyncPinnedTransport, PinnedTransport
-from tests.fake_router import FakeRouter, FakeVerifier, Pki
+from aptos_inference_hermes.verifier._error import VerificationError
+from tests.fake_router import DIGEST, FakeRouter, FakeVerifier, Pki
 
 MESSAGES = [{"role": "user", "content": "ping"}]
 
@@ -77,6 +84,85 @@ def test_verification_failure_stops_the_request(
     assert isinstance(cause, ValueError)
     assert str(cause) == "bad quote"
     assert fake_router.api_requests() == []
+
+
+def _failed_check(error: BaseException, failure: type[Exception], text: str) -> None:
+    """`error` is the failure itself (openai 3.x), or a connection error that names it (2.x)."""
+    assert check_failure(error).__class__ is failure
+    if isinstance(error, openai.APIConnectionError):
+        assert str(error) == f"{failure.__name__}: {text}"
+        assert isinstance(error.__cause__, failure)
+    else:
+        assert str(error) == text
+
+
+def test_a_failed_verification_names_itself(
+    fake_router: FakeRouter, session: RouterSession, verifier: FakeVerifier
+) -> None:
+    verifier.error = VerificationError("dcap", "bad quote")
+    with pytest.raises((openai.APIConnectionError, VerificationError)) as caught:
+        make(session).chat.completions.create(model="glm-5.3", messages=MESSAGES)
+    _failed_check(caught.value, VerificationError, "bad quote")
+    assert fake_router.api_requests() == []
+
+
+def test_an_unpinned_release_names_itself(
+    fake_router: FakeRouter, pki: Pki, verifier: FakeVerifier
+) -> None:
+    router = fake_router.config(release_digests=("cd" * 32,))
+    session = RouterSession(router, context_factory=pki.client_context, verify=verifier)
+    with pytest.raises((openai.APIConnectionError, ReleaseNotPinnedError)) as caught:
+        make(session).chat.completions.create(model="glm-5.3", messages=MESSAGES, stream=True)
+    _failed_check(
+        caught.value, ReleaseNotPinnedError, f"attested release digest {DIGEST} is not pinned"
+    )
+    assert fake_router.api_requests() == []
+
+
+def test_the_async_client_names_a_failed_check(
+    fake_router: FakeRouter, session: RouterSession, verifier: FakeVerifier
+) -> None:
+    verifier.error = VerificationError("policy", "wrong repository")
+    async_client = async_client_from(make(session))
+
+    async def run() -> None:
+        await async_client.chat.completions.create(model="glm-5.3", messages=MESSAGES)
+
+    with pytest.raises((openai.APIConnectionError, VerificationError)) as caught:
+        anyio.run(run)
+    _failed_check(caught.value, VerificationError, "wrong repository")
+    assert fake_router.api_requests() == []
+
+
+def test_a_network_failure_keeps_the_openai_error(
+    fake_router: FakeRouter, session: RouterSession
+) -> None:
+    fake_router.close()
+    with pytest.raises((openai.APIConnectionError, httpx.ConnectError)) as caught:
+        make(session).chat.completions.create(model="glm-5.3", messages=MESSAGES)
+    assert check_failure(caught.value) is None
+    if isinstance(caught.value, openai.APIConnectionError):
+        assert str(caught.value) == "Connection error."
+
+
+def test_naming_only_changes_a_connection_error_from_a_check() -> None:
+    request = httpx.Request("POST", "https://router.test/v1/chat/completions")
+
+    def raised(error: openai.APIConnectionError, cause: BaseException) -> openai.APIConnectionError:
+        error.__cause__ = cause
+        return error
+
+    named = _naming_the_check(
+        raised(openai.APIConnectionError(request=request), PinMismatchError("key changed"))
+    )
+    assert named is not None
+    assert type(named) is openai.APIConnectionError
+    assert str(named) == "PinMismatchError: key changed"
+    assert named.request is request
+    unrelated = raised(openai.APIConnectionError(request=request), httpx.ConnectError("refused"))
+    assert _naming_the_check(unrelated) is None
+    timeout = raised(openai.APITimeoutError(request=request), PinMismatchError("key changed"))
+    assert _naming_the_check(timeout) is None
 
 
 def _limits(timeout: Any) -> tuple[float | None, ...]:

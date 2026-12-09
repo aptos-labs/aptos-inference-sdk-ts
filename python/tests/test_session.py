@@ -7,7 +7,11 @@ from collections.abc import Callable
 import httpx
 import pytest
 
-from aptos_inference_hermes._errors import OriginError, ReleaseNotPinnedError
+from aptos_inference_hermes._errors import (
+    AttestationUnavailableError,
+    OriginError,
+    ReleaseNotPinnedError,
+)
 from aptos_inference_hermes._session import (
     ATTESTATION_PATH,
     MAX_DOCUMENT_BYTES,
@@ -140,15 +144,26 @@ def test_accepts_a_pinned_release_in_any_case(
     assert session.current().pin == fake_router.leaf.spki
 
 
-@pytest.mark.parametrize("status", [404, 500, 503])
+@pytest.mark.parametrize("status", [404, 429, 500, 503])
 def test_rejects_a_failed_attestation_request(
     fake_router: FakeRouter, pki: Pki, verifier: FakeVerifier, status: int
 ) -> None:
     fake_router.attestation_status = status
     session = make_session(fake_router, pki, verifier)
-    with pytest.raises(OriginError, match=f"attestation request failed: {status}"):
+    with pytest.raises(AttestationUnavailableError, match=f"attestation request failed: {status}"):
         session.current()
     assert verifier.calls == []
+
+
+def test_a_failed_attestation_request_is_an_origin_error(
+    fake_router: FakeRouter, pki: Pki, verifier: FakeVerifier
+) -> None:
+    fake_router.attestation_status = 503
+    session = make_session(fake_router, pki, verifier)
+    with pytest.raises(OriginError) as caught:
+        session.current()
+    assert isinstance(caught.value, AttestationUnavailableError)
+    assert caught.value.status_code == 503
 
 
 def test_does_not_follow_a_redirect(
@@ -157,7 +172,7 @@ def test_does_not_follow_a_redirect(
     fake_router.attestation_status = 302
     fake_router.attestation_headers = {"location": f"{fake_router.base_url}/elsewhere"}
     session = make_session(fake_router, pki, verifier)
-    with pytest.raises(OriginError, match="attestation request failed: 302"):
+    with pytest.raises(AttestationUnavailableError, match="attestation request failed: 302"):
         session.current()
     assert len(fake_router.requests) == 1
 

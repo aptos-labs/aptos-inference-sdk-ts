@@ -1,22 +1,27 @@
-"""The plugin inside Hermes: discovery, the client seams, auxiliary tasks, vision and metadata.
+"""The plugin inside Hermes: discovery, the client seams, auxiliary tasks, vision, metadata and
+the handling of a failed check.
 
-Each test uses the plugin module that Hermes itself imported, not `aptos_inference_hermes`.
+Each test uses the plugin module that Hermes itself imported, not `aptos_inference_hermes`. Its
+error classes are other classes than those of `aptos_inference_hermes`.
 """
 
 from __future__ import annotations
 
+import dataclasses
+import importlib
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import anyio
+import httpx
+import openai
 import providers
 import pytest
 
 from aptos_inference_hermes._config import DEFAULT_BASE_URL
-from aptos_inference_hermes._session import RouterSession
-from tests.fake_router import FakeRouter, FakeVerifier, Pki
+from tests.fake_router import DIGEST, FakeRouter, FakeVerifier, Pki
 
 MESSAGES = [{"role": "user", "content": "ping"}]
 
@@ -32,11 +37,18 @@ class Plugin:
         self.client: ModuleType = sys.modules[f"{self.package_name}._client"]
         self.config: ModuleType = sys.modules[f"{self.package_name}._config"]
         self.errors: ModuleType = sys.modules[f"{self.package_name}._errors"]
+        self.session: ModuleType = sys.modules[f"{self.package_name}._session"]
+        self.verifier_errors = importlib.import_module(f"{self.package_name}.verifier._error")
 
-    def use_session(self, fake_router: FakeRouter, pki: Pki, verifier: FakeVerifier) -> None:
-        router = self.config.router_for(fake_router.base_url, {})
-        session = RouterSession(router, context_factory=pki.client_context, verify=verifier)
-        self.client._sessions[router] = session
+    def use_session(
+        self, fake_router: FakeRouter, pki: Pki, verifier: FakeVerifier, **router: Any
+    ) -> None:
+        """Serve the fake router to the plugin. `router` changes the session's settings."""
+        key = self.config.router_for(fake_router.base_url, {})
+        session = self.session.RouterSession(
+            dataclasses.replace(key, **router), context_factory=pki.client_context, verify=verifier
+        )
+        self.client._sessions[key] = session
 
 
 @pytest.fixture
@@ -219,10 +231,20 @@ def test_vision_model_from_the_router_model_list(
 def test_no_vision_model_when_the_router_is_unreachable(
     plugin: Plugin, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("APTOS_INFERENCE_API_KEY", "list-key")
     monkeypatch.setenv("APTOS_INFERENCE_BASE_URL", "https://127.0.0.1:1/v1")
     assert plugin.profile.default_vision_model() is None
     monkeypatch.delenv("APTOS_INFERENCE_BASE_URL")
     assert plugin.profile.default_vision_model() is None
+
+
+def test_no_model_list_request_without_a_key(
+    on_fake_router: Plugin, fake_router: FakeRouter, verifier: FakeVerifier
+) -> None:
+    assert on_fake_router.profile.default_vision_model() is None
+    assert on_fake_router.profile.fetch_models(base_url=fake_router.base_url) is None
+    assert fake_router.requests == []
+    assert verifier.calls == []
 
 
 def test_vision_requests_stay_on_the_router(
@@ -276,3 +298,159 @@ def test_fetch_models_uses_the_pinned_session(
     models = on_fake_router.profile.fetch_models(api_key="k", base_url=fake_router.base_url)
     assert models == ["glm-5.3", "vision-test"]
     assert len(verifier.calls) == 1
+
+
+# A failed check, as the Hermes turn loop sees it.
+
+
+class _AgentWithFallback:
+    """A Hermes agent with one fallback provider. Only the fallback seam and the error summary
+    are real. Every other helper does nothing."""
+
+    log_prefix = ""
+    verbose = False
+    provider = "aptos"
+    _fallback_chain = (object(),)
+    _fallback_index = 0
+    _credential_pool = None
+    _interrupt_requested = False
+
+    def __init__(self) -> None:
+        from agent.api_error_summary import ApiErrorSummaryMixin
+
+        self._summarize_api_error = ApiErrorSummaryMixin._summarize_api_error
+        self.fallbacks: list[dict[str, Any]] = []
+
+    def _has_pending_fallback(self) -> bool:
+        return True
+
+    def _try_activate_fallback(self, **kwargs: Any) -> bool:
+        self.fallbacks.append(kwargs)
+        return True
+
+    def __getattr__(self, name: str) -> Any:
+        return lambda *args, **kwargs: None
+
+
+def _settle(
+    plugin: Plugin, error: BaseException, monkeypatch: pytest.MonkeyPatch, *, retry_count: int = 0
+) -> tuple[Any, Any, _AgentWithFallback]:
+    """Classify `error` for the provider `aptos` and let Hermes decide what the turn does next.
+
+    The action is "return" when Hermes ends the turn, "fallthrough" when it waited and sends the
+    request again, and "break" when it switches to the fallback provider. The wait is zero.
+    """
+    from agent.error_classifier import classify_api_error
+    from agent.turn_api_error import settle_unrecovered_error
+
+    monkeypatch.setattr(
+        "agent.conversation_loop._credential_refresh_profile", lambda agent: plugin.profile
+    )
+    monkeypatch.setattr("agent.turn_api_error.compute_error_backoff", lambda *a, **k: 0.0)
+    agent = _AgentWithFallback()
+    classified = classify_api_error(error, provider="aptos", model="glm-5.3")
+    retry = SimpleNamespace(
+        provider_stale_refresh_attempted=False,
+        primary_recovery_attempted=False,
+        restart_with_redirected_messages=False,
+    )
+    verdict = settle_unrecovered_error(
+        agent, api_error=error, classified=classified, _retry=retry, status_code=None,
+        error_msg=str(error), is_context_length_error=False, is_rate_limited=False,
+        _is_zai_coding_overload=False, _provider="aptos", _base=DEFAULT_BASE_URL,
+        _model="glm-5.3", messages=[], api_messages=[], api_kwargs={}, active_system_prompt="",
+        conversation_history=None, approx_tokens=10, retry_count=retry_count, max_retries=3,
+        compression_attempts=0, api_call_count=1,
+    )  # fmt: skip
+    return classified, verdict, agent
+
+
+def _failed_request(plugin: Plugin, fake_router: FakeRouter) -> BaseException:
+    client = _main_client("aptos", "test-key", fake_router.base_url)
+    with pytest.raises(Exception) as caught:
+        client.chat.completions.create(model="glm-5.3", messages=MESSAGES)
+    assert fake_router.api_requests() == []
+    return caught.value
+
+
+def _connection_error(cause: BaseException) -> openai.APIConnectionError:
+    """The error that openai 2.x raises when the transport raises `cause`."""
+    request = httpx.Request("POST", f"{DEFAULT_BASE_URL}/chat/completions")
+    error = openai.APIConnectionError(request=request)
+    error.__cause__ = cause
+    return error
+
+
+def test_a_failed_verification_ends_the_turn_without_fallback(
+    on_fake_router: Plugin,
+    fake_router: FakeRouter,
+    verifier: FakeVerifier,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent.error_classifier import FailoverReason
+
+    verifier.error = on_fake_router.verifier_errors.VerificationError("dcap", "bad quote")
+    error = _failed_request(on_fake_router, fake_router)
+    classified, verdict, agent = _settle(on_fake_router, error, monkeypatch)
+
+    assert classified.reason is FailoverReason.unknown
+    assert classified.retryable is False
+    assert classified.should_fallback is False
+    assert classified.should_rotate_credential is False
+    assert classified.error_context["hook_declines_fallback"] is True
+    assert classified.error_context["hook_declines_rotation"] is True
+    assert classified.message == "VerificationError: bad quote"
+    assert verdict.action == "return"
+    assert agent.fallbacks == []
+    assert verdict.result["failure_retryable"] is False
+    assert "retrying won't help" in verdict.result["final_response"]
+    assert "Provider said: VerificationError: bad quote" in verdict.result["final_response"]
+
+
+def test_an_unpinned_release_ends_the_turn_without_fallback(
+    plugin: Plugin,
+    fake_router: FakeRouter,
+    pki: Pki,
+    verifier: FakeVerifier,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plugin.use_session(fake_router, pki, verifier, release_digests=("cd" * 32,))
+    error = _failed_request(plugin, fake_router)
+    classified, verdict, agent = _settle(plugin, error, monkeypatch)
+
+    assert classified.retryable is False
+    assert verdict.action == "return"
+    assert agent.fallbacks == []
+    reason = f"ReleaseNotPinnedError: attested release digest {DIGEST} is not pinned"
+    assert f"Provider said: {reason}" in verdict.result["final_response"]
+
+
+def test_hermes_retries_a_pin_mismatch(plugin: Plugin, monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent.error_classifier import FailoverReason
+
+    error = _connection_error(plugin.errors.PinMismatchError("the router key changed"))
+    classified, verdict, agent = _settle(plugin, error, monkeypatch)
+    assert classified.reason is FailoverReason.timeout
+    assert classified.retryable is True
+    assert verdict.action == "fallthrough"
+    assert agent.fallbacks == []
+
+
+@pytest.mark.parametrize(("status", "retried"), [(503, True), (429, True), (404, False)])
+def test_hermes_retries_an_unavailable_attestation_only_when_it_can_pass(
+    plugin: Plugin, monkeypatch: pytest.MonkeyPatch, status: int, retried: bool
+) -> None:
+    error = _connection_error(plugin.errors.AttestationUnavailableError(status))
+    classified, verdict, _ = _settle(plugin, error, monkeypatch)
+    assert classified.retryable is retried
+    assert verdict.action == ("fallthrough" if retried else "return")
+
+
+def test_other_errors_keep_the_hermes_classification(plugin: Plugin) -> None:
+    from agent.error_classifier import classify_api_error
+
+    error = _connection_error(httpx.ConnectError("connection refused"))
+    with_hook = classify_api_error(error, provider="aptos", model="glm-5.3")
+    without_hook = classify_api_error(error, provider="openrouter", model="glm-5.3")
+    assert (with_hook.reason, with_hook.retryable) == (without_hook.reason, without_hook.retryable)
+    assert "hook_declines_fallback" not in with_hook.error_context

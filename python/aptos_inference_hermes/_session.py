@@ -16,7 +16,7 @@ from typing import Any
 import httpx
 
 from ._config import Router
-from ._errors import OriginError, ReleaseNotPinnedError
+from ._errors import AttestationUnavailableError, OriginError, ReleaseNotPinnedError
 from ._tls import SpkiRecorder, equal_hex, recording_context
 
 ATTESTATION_PATH = "/.well-known/tinfoil-attestation"
@@ -53,7 +53,7 @@ def fetch_document(
         client.stream("GET", url) as response,
     ):
         if not 200 <= response.status_code < 300:
-            raise OriginError(f"attestation request failed: {response.status_code}")
+            raise AttestationUnavailableError(response.status_code)
         body = bytearray()
         for chunk in response.iter_bytes():
             body += chunk

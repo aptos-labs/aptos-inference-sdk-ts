@@ -13,7 +13,7 @@ import openai
 
 from ._cache_secret import resolve_cache_secret
 from ._config import API_KEY_ENV, Router, router_for
-from ._errors import ConfigError
+from ._errors import ConfigError, check_failure
 from ._session import RouterSession
 from ._transport import AsyncPinnedTransport, PinnedTransport
 
@@ -64,6 +64,20 @@ def _check_transport(http_client: object, expected: type) -> Any:
     return transport
 
 
+def _naming_the_check(error: openai.APIConnectionError) -> openai.APIConnectionError | None:
+    """A copy of `error` whose message names the failed check, or None when no check failed.
+
+    openai 2.x gives every transport error the message "Connection error.", and Hermes shows
+    only that message.
+    """
+    failure = check_failure(error.__cause__)
+    if failure is None or isinstance(error, openai.APITimeoutError):
+        return None
+    return openai.APIConnectionError(
+        message=f"{type(failure).__name__}: {failure}", request=error.request
+    )
+
+
 class AttestedOpenAI(openai.OpenAI):
     """`openai.OpenAI` with a transport that is pinned to the attested router."""
 
@@ -76,6 +90,15 @@ class AttestedOpenAI(openai.OpenAI):
         super().__init__(http_client=http_client, **kwargs)
         self.organization = None
         self.project = None
+
+    def request(self, *args: Any, **kwargs: Any) -> Any:
+        try:
+            return super().request(*args, **kwargs)
+        except openai.APIConnectionError as error:
+            named = _naming_the_check(error)
+            if named is None:
+                raise
+            raise named from error.__cause__
 
     @staticmethod
     def HERMES_ASYNC_CLIENT(sync_client: AttestedOpenAI) -> AttestedAsyncOpenAI:
@@ -95,6 +118,15 @@ class AttestedAsyncOpenAI(openai.AsyncOpenAI):
         super().__init__(http_client=http_client, **kwargs)
         self.organization = None
         self.project = None
+
+    async def request(self, *args: Any, **kwargs: Any) -> Any:
+        try:
+            return await super().request(*args, **kwargs)
+        except openai.APIConnectionError as error:
+            named = _naming_the_check(error)
+            if named is None:
+                raise
+            raise named from error.__cause__
 
 
 def build_client(

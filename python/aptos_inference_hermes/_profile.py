@@ -22,6 +22,7 @@ from ._config import (
     parse_base_url,
     router_for,
 )
+from ._errors import classify_api_error
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +49,9 @@ class AptosProfile(ProviderProfile):
         try:
             router = router_for(base_url or self._runtime_base_url())
             key = api_key or known_api_key(router, os.environ)
+            if not key:
+                logger.debug("%s: no API key, so no model list", self.name)
+                return None
             models = list_models(session_for(router), api_key=key, timeout=timeout)
         except Exception as error:
             logger.warning("%s: the router model list is not available: %s", self.name, error)
@@ -75,7 +79,11 @@ class AptosProfile(ProviderProfile):
             return configured
         try:
             router = router_for(self._runtime_base_url())
-            models = list_models(session_for(router), api_key=known_api_key(router, os.environ))
+            key = known_api_key(router, os.environ)
+            if not key:
+                logger.debug("%s: no API key, so no vision model", self.name)
+                return None
+            models = list_models(session_for(router), api_key=key)
         except Exception as error:
             logger.warning("%s: no vision model found: %s", self.name, error)
             return None
@@ -105,4 +113,5 @@ def build_profile() -> AptosProfile:
         },
         hostnames=(host,),
         strict_client=True,
+        classify_api_error=classify_api_error,
     )

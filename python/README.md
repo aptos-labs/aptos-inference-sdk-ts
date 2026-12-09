@@ -47,6 +47,8 @@ The plugin finds the vision model in the model list of the router: the first mod
 | `APTOS_INFERENCE_VISION_MODEL` | first `multimodal` model of the router | Model for `vision_analyze`. |
 | `APTOS_INFERENCE_USER_CACHE_SECRET` | `~/.aptos-inference/user_cache_secret` | Secret that separates your prompt cache from the cache of other users. If the file does not exist, the plugin makes it. The TypeScript SDK uses the same file. |
 
+Put these variables in `~/.hermes/.env`. Hermes 1.0.0 runs each chat in a gateway process in the background, and the plugin runs in that process. The gateway reads `~/.hermes/.env` again before each turn, so a change there applies to the next turn. A variable that you export in a shell does not reach a gateway that is already running.
+
 ## What the plugin checks
 
 1. On the first request, the plugin gets the attestation document from `/.well-known/tinfoil-attestation`. The request carries a new random nonce.
@@ -60,13 +62,16 @@ The plugin connects directly to the router. It ignores `HTTPS_PROXY` and the oth
 
 ## Errors
 
-When a check fails, Hermes shows the error and stops the request. It does not send the request to another provider.
+When a check fails, Hermes ends the turn at once and shows the error, for example `Provider said: ReleaseNotPinnedError: attested release digest … is not pinned`. It does not send the request again, and it does not send it to a fallback provider.
+
+Two failures can happen while the router restarts: `PinMismatchError`, and `AttestationUnavailableError` with the status 408, 429 or 5xx. Hermes retries these two as connection errors.
 
 | Error | Cause |
 |---|---|
 | `ConfigError` | The API key is missing, or a variable has a bad value. |
 | `VerificationError` | The attestation document failed a check. Its `category` names the check. |
-| `OriginError` | The attested release, tag or TLS key is not the expected one, or the router sent an error for the attestation request. |
+| `OriginError` | The attested release, tag or TLS key is not the expected one. |
+| `AttestationUnavailableError` | The router answered the attestation request with an error status. Its `status_code` gives the status. It is a subclass of `OriginError`. |
 | `ReleaseNotPinnedError` | The attested release digest is not in `APTOS_INFERENCE_RELEASE_DIGESTS`. |
 | `PinMismatchError` | A connection presented a key other than the attested key. |
 | `RedirectRefusedError` | The router answered with a redirect. |
