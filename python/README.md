@@ -79,7 +79,7 @@ Two failures can happen while the router restarts: `PinMismatchError`, and `Atte
 ## What the plugin does not cover
 
 - Tools that call other services, for example web search, image generation, text to speech and the browser tools. Those tools send their content to those services. Turn them off if that content must stay on the router.
-- Connections of Hermes itself. For example, Hermes can download the public model catalog from `models.dev`.
+- Connections of Hermes itself. For example, Hermes can download the public model catalog from `models.dev`, and it asks `api.github.com` for its latest release.
 - `hermes doctor`. It does not check the router.
 
 ## Development
