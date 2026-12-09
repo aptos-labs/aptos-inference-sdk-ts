@@ -1,0 +1,24 @@
+name: aptos-inference
+kind: model-provider
+version: 0.1.0
+manifest_version: 2
+description: Aptos confidential inference. Verifies the router attestation and pins the router TLS key.
+homepage: https://github.com/aptos-labs/aptos-inference-sdk-ts/tree/main/python
+license: Apache-2.0
+tags: [models, confidential-computing, attestation]
+requires_hermes: ">=1.0.0"
+requires_env:
+  - name: APTOS_INFERENCE_API_KEY
+    description: API key of the Aptos inference router
+    secret: true
+optional_env:
+  - name: APTOS_INFERENCE_VISION_MODEL
+    description: Router model for image descriptions. Default is the first router model that accepts images
+  - name: APTOS_INFERENCE_RELEASE_DIGESTS
+    description: Comma-separated SHA-256 digests of the router releases to accept. Default is any verified release
+  - name: APTOS_INFERENCE_CONFIG_REPO
+    description: Repository of the signed router releases, as owner/repo or owner/repo@tag
+  - name: APTOS_INFERENCE_BASE_URL
+    description: Router URL, as https://host/v1. Default is the router of the SDK
+  - name: APTOS_INFERENCE_USER_CACHE_SECRET
+    description: Prompt-cache secret. Default is the value in ~/.aptos-inference/user_cache_secret
