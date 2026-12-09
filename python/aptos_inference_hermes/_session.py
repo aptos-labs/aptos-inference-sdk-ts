@@ -16,8 +16,13 @@ from typing import Any
 import httpx
 
 from ._config import Router
-from ._errors import AttestationUnavailableError, OriginError, ReleaseNotPinnedError
-from ._tls import SpkiRecorder, equal_hex, recording_context
+from ._errors import (
+    AttestationUnavailableError,
+    OriginError,
+    PinMismatchError,
+    ReleaseNotPinnedError,
+)
+from ._tls import SpkiRecorder, equal_hex, pinned_context, recording_context
 
 ATTESTATION_PATH = "/.well-known/tinfoil-attestation"
 MAX_DOCUMENT_BYTES = 4 * 1024 * 1024
@@ -36,6 +41,7 @@ class Attestation:
     evidence: Any
     pin: str
     expires_at: float
+    tls_context: ssl.SSLContext
 
 
 def fetch_document(
@@ -94,11 +100,19 @@ class RouterSession:
         self._lock = threading.Lock()
         self._current: Attestation | None = None
 
+    @property
+    def cached(self) -> Attestation | None:
+        """Read the current verdict without starting a verification or waiting for network I/O."""
+        attestation = self._current
+        if attestation is not None and self._clock() < attestation.expires_at:
+            return attestation
+        return None
+
     def current(self) -> Attestation:
         """Return the current attestation. Verify the router first when there is none."""
         with self._lock:
-            existing = self._current
-            if existing is not None and self._clock() < existing.expires_at:
+            existing = self.cached
+            if existing is not None:
                 return existing
             self._current = None
             attestation = self._open()
@@ -126,4 +140,13 @@ class RouterSession:
         if seen is None or not equal_hex(seen, evidence.tls_public_key):
             raise OriginError("the attestation connection key is not the attested key")
         expires_at = min(float(evidence.collateral_expires_at), self._clock() + SESSION_SECONDS)
-        return Attestation(evidence=evidence, pin=evidence.tls_public_key, expires_at=expires_at)
+        pin = evidence.tls_public_key
+
+        def expected_pin() -> str:
+            current = self.cached
+            if current is None or current.pin != pin:
+                raise PinMismatchError("the router key changed before the TLS handshake completed")
+            return pin
+
+        context = pinned_context(self.context_factory(), expected_pin)
+        return Attestation(evidence=evidence, pin=pin, expires_at=expires_at, tls_context=context)

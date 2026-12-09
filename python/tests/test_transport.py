@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import threading
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 
 import anyio
 import httpcore
@@ -9,7 +11,7 @@ import httpx
 import pytest
 
 from aptos_inference_hermes._errors import OriginError, PinMismatchError, RedirectRefusedError
-from aptos_inference_hermes._session import SESSION_SECONDS, RouterSession
+from aptos_inference_hermes._session import SESSION_SECONDS, Attestation, RouterSession
 from aptos_inference_hermes._transport import (
     AsyncPinnedTransport,
     PinnedTransport,
@@ -19,6 +21,7 @@ from aptos_inference_hermes._transport import (
 from tests.fake_router import FakeRouter, FakeVerifier, Pki, Recorded
 
 CHAT = {"model": "glm-5.3", "messages": [{"role": "user", "content": "ping"}]}
+STREAM_BODY = b"streaming response chunk\n" * 16384
 
 
 class Clock:
@@ -238,6 +241,69 @@ def test_drops_pooled_connections_when_the_key_changes(
     assert fake_router.connections == 4
 
 
+@pytest.fixture
+def stream_url(fake_router: FakeRouter) -> str:
+    def stream(router: FakeRouter, request: Recorded) -> tuple[int, dict[str, str], bytes]:
+        return 200, {}, STREAM_BODY
+
+    fake_router.routes[("GET", "/v1/stream")] = stream
+    return f"{fake_router.base_url}/stream"
+
+
+def test_rotation_keeps_the_open_response_readable(
+    fake_router: FakeRouter, timed_session: RouterSession, clock: Clock, stream_url: str
+) -> None:
+    transport = PinnedTransport(timed_session, "")
+    with httpx.Client(transport=transport) as client:
+        with client.stream("GET", stream_url) as response:
+            chunks = response.iter_raw(chunk_size=8192)
+            first = next(chunks)
+            [original] = transport._pool.connections
+            fake_router.rotate()
+            clock.now += SESSION_SECONDS
+            assert client.get(f"{fake_router.base_url}/models").status_code == 200
+            # Hermes can still reach the original socket to interrupt its response.
+            assert original in transport._pool.connections
+            assert len(transport._pool.connections) == 2
+            assert first + b"".join(chunks) == STREAM_BODY
+        assert original not in transport._pool.connections
+        assert client.get(f"{fake_router.base_url}/models").status_code == 200
+    assert fake_router.connections == 4
+
+
+def test_delayed_request_uses_the_newly_verified_key(
+    fake_router: FakeRouter,
+    timed_session: RouterSession,
+    clock: Clock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    current = timed_session.current
+    paused, resume = threading.Event(), threading.Event()
+    main = threading.current_thread()
+
+    def delayed_current() -> Attestation:
+        verified = current()
+        if threading.current_thread() is not main:
+            paused.set()
+            if not resume.wait(timeout=5):
+                raise TimeoutError("timed out waiting for key rotation")
+        return verified
+
+    monkeypatch.setattr(timed_session, "current", delayed_current)
+    models = f"{fake_router.base_url}/models"
+    with client_for(timed_session) as client, ThreadPoolExecutor(max_workers=1) as executor:
+        pending = executor.submit(client.get, models)
+        try:
+            assert paused.wait(timeout=5)
+            fake_router.rotate()
+            clock.now += SESSION_SECONDS
+            assert client.get(models).status_code == 200
+        finally:
+            resume.set()
+        assert pending.result(timeout=5).status_code == 200
+    assert fake_router.connections == 3  # Two attestations and one API connection.
+
+
 def test_transport_exposes_the_pool_for_hermes(session: RouterSession) -> None:
     transport = PinnedTransport(session, "")
     assert isinstance(transport, httpx.HTTPTransport)
@@ -292,6 +358,29 @@ def test_async_transport_retries_once_after_a_key_change(
 
     assert async_run(run) == 200
     assert len(verifier.calls) == 2
+
+
+def test_async_rotation_keeps_the_open_response_readable(
+    fake_router: FakeRouter, timed_session: RouterSession, clock: Clock, stream_url: str
+) -> None:
+    async def run() -> None:
+        transport = AsyncPinnedTransport(timed_session, "")
+        async with httpx.AsyncClient(transport=transport) as client:
+            async with client.stream("GET", stream_url) as response:
+                chunks = response.aiter_raw(chunk_size=8192)
+                first = await anext(chunks)
+                [original] = transport._pool.connections
+                fake_router.rotate()
+                clock.now += SESSION_SECONDS
+                assert (await client.get(f"{fake_router.base_url}/models")).status_code == 200
+                assert original in transport._pool.connections
+                assert len(transport._pool.connections) == 2
+                assert first + b"".join([part async for part in chunks]) == STREAM_BODY
+            assert original not in transport._pool.connections
+            assert (await client.get(f"{fake_router.base_url}/models")).status_code == 200
+
+    async_run(run)
+    assert fake_router.connections == 4
 
 
 def test_async_transport_refuses_origin_redirect_and_failed_verification(
