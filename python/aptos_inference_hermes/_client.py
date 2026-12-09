@@ -5,7 +5,9 @@ from __future__ import annotations
 import os
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from hashlib import sha256
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -25,8 +27,7 @@ FORWARDED = ("timeout", "default_headers", "default_query")
 
 _lock = threading.Lock()
 _sessions: dict[Router, RouterSession] = {}
-_api_keys: dict[Router, str] = {}
-_model_lists: dict[Router, tuple[float, list[dict[str, Any]]]] = {}
+_model_lists: dict[tuple[Router, bytes], tuple[float, list[dict[str, Any]]]] = {}
 
 
 def session_for(router: Router) -> RouterSession:
@@ -38,22 +39,10 @@ def session_for(router: Router) -> RouterSession:
         return session
 
 
-def remember_api_key(router: Router, api_key: str) -> None:
-    with _lock:
-        _api_keys[router] = api_key
-
-
-def known_api_key(router: Router, environ: Mapping[str, str]) -> str:
-    """The key from the environment, else the last key that a client of the router used."""
-    with _lock:
-        return environ.get(API_KEY_ENV, "") or _api_keys.get(router, "")
-
-
 def reset() -> None:
-    """Forget all sessions, keys and model lists. For tests."""
+    """Forget all sessions and model lists. For tests."""
     with _lock:
         _sessions.clear()
-        _api_keys.clear()
         _model_lists.clear()
 
 
@@ -130,7 +119,12 @@ class AttestedAsyncOpenAI(openai.AsyncOpenAI):
 
 
 def build_client(
-    session: RouterSession, *, api_key: str, cache_secret: str, **client_kwargs: Any
+    session: RouterSession,
+    *,
+    api_key: str,
+    cache_secret: str,
+    check_profile: Callable[[httpx.Request], None] | None = None,
+    **client_kwargs: Any,
 ) -> AttestedOpenAI:
     """Build a client from the keyword arguments that Hermes gives `create_client`."""
     if not api_key:
@@ -139,6 +133,7 @@ def build_client(
     max_retries = client_kwargs.get("max_retries")
     http_client = httpx.Client(
         transport=PinnedTransport(session, cache_secret),
+        event_hooks={"request": [check_profile]} if check_profile else None,
         timeout=HERMES_TIMEOUT,
         follow_redirects=False,
         trust_env=False,
@@ -153,25 +148,35 @@ def build_client(
 
 
 def create_client(
-    *, base_url: str, api_key: str, environ: Mapping[str, str] | None = None, **kwargs: Any
+    *,
+    base_url: str,
+    api_key: str,
+    environ: Mapping[str, str] | None = None,
+    cache_home: Path | None = None,
+    **kwargs: Any,
 ) -> AttestedOpenAI:
     """Build a client for the router at `base_url` with the process-wide session."""
     env = os.environ if environ is None else environ
     router = router_for(base_url, env)
-    client = build_client(
+    return build_client(
         session_for(router),
         api_key=api_key,
-        cache_secret=resolve_cache_secret(environ=env),
+        cache_secret=resolve_cache_secret(environ=env, home=cache_home),
         **kwargs,
     )
-    remember_api_key(router, api_key)
-    return client
 
 
 def async_client_from(sync_client: AttestedOpenAI) -> AttestedAsyncOpenAI:
     """Build an async client with the same router, key, headers, query and timeouts."""
     transport: PinnedTransport = _check_transport(sync_client._client, PinnedTransport)
+    request_hooks = tuple(sync_client._client.event_hooks["request"])
+
+    async def check_profile(request: httpx.Request) -> None:
+        for hook in request_hooks:
+            hook(request)
+
     http_client = httpx.AsyncClient(
+        event_hooks={"request": [check_profile]},
         transport=AsyncPinnedTransport(transport.session, transport.cache_secret),
         timeout=sync_client._client.timeout,
         follow_redirects=False,
@@ -193,8 +198,9 @@ def list_models(
 ) -> list[dict[str, Any]]:
     """GET the model list of the router through a pinned connection. Cached for 10 minutes."""
     router = session.router
+    cache_key = (router, sha256(api_key.encode()).digest())
     with _lock:
-        cached = _model_lists.get(router)
+        cached = _model_lists.get(cache_key)
     if cached is not None and time.monotonic() < cached[0]:
         return cached[1]
     headers = {"authorization": f"Bearer {api_key}"} if api_key else {}
@@ -212,5 +218,9 @@ def list_models(
         raise ValueError("the model list is not a list")
     models = [item for item in items if isinstance(item, dict) and isinstance(item.get("id"), str)]
     with _lock:
-        _model_lists[router] = (time.monotonic() + MODEL_LIST_SECONDS, models)
+        now = time.monotonic()
+        for key, (expires, _) in list(_model_lists.items()):
+            if expires <= now:
+                del _model_lists[key]
+        _model_lists[cache_key] = (now + MODEL_LIST_SECONDS, models)
     return models

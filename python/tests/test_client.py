@@ -18,7 +18,6 @@ from aptos_inference_hermes._client import (
     async_client_from,
     build_client,
     create_client,
-    known_api_key,
     list_models,
     session_for,
 )
@@ -319,8 +318,10 @@ def test_create_client_shares_one_session_per_router(
         "env-secret",
         "env-secret",
     ]
-    assert known_api_key(router, {}) == "k2"
-    assert known_api_key(router, {"APTOS_INFERENCE_API_KEY": "env-key"}) == "env-key"
+    assert [r.headers["authorization"] for r in fake_router.api_requests()] == [
+        "Bearer k1",
+        "Bearer k2",
+    ]
 
 
 def test_create_client_makes_the_cache_secret_file(
@@ -355,6 +356,17 @@ def test_list_models_through_the_pin(
     assert request.headers["authorization"] == "Bearer k"
     assert "user_cache_secret" not in request.body.decode()
     assert len(verifier.calls) == 1
+
+
+def test_model_list_cache_isolated_by_credential(
+    fake_router: FakeRouter, session: RouterSession
+) -> None:
+    for key in ("first", "second", "first"):
+        list_models(session, api_key=key)
+    assert [r.headers["authorization"] for r in fake_router.api_requests()] == [
+        "Bearer first",
+        "Bearer second",
+    ]
 
 
 def test_list_models_without_a_key(fake_router: FakeRouter, session: RouterSession) -> None:

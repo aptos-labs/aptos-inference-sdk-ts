@@ -13,7 +13,7 @@ requires_env:
     secret: true
 optional_env:
   - name: APTOS_INFERENCE_VISION_MODEL
-    description: Router model for image descriptions. Default is the first router model that accepts images
+    description: Suggested vision model for automatic discovery. An explicit auxiliary.vision.model takes precedence
   - name: APTOS_INFERENCE_RELEASE_DIGESTS
     description: Comma-separated SHA-256 digests of the router releases to accept. Default is any verified release
   - name: APTOS_INFERENCE_CONFIG_REPO
@@ -21,4 +21,4 @@ optional_env:
   - name: APTOS_INFERENCE_BASE_URL
     description: Router URL, as https://host/v1. Default is the router of the SDK
   - name: APTOS_INFERENCE_USER_CACHE_SECRET
-    description: Prompt-cache secret. Default is the value in ~/.aptos-inference/user_cache_secret
+    description: Prompt-cache secret. Defaults to the SDK cache-secret file for a single user or a separate file per served Hermes profile

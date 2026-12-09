@@ -16,7 +16,7 @@ Hermes loads provider plugins when it starts. You do not need `hermes plugins en
 
 ## Configure
 
-Add this to `~/.hermes/config.yaml`:
+Set the main provider in the active profile's `config.yaml`. For image analysis, replace `<router-vision-model>` with a multimodal model ID from your router. Keep the explicit vision URL even when using the default router. It makes Hermes 1.0.0 stop if the Aptos vision client is unavailable.
 
 ```yaml
 model:
@@ -24,17 +24,18 @@ model:
   default: glm-5.3
 agent:
   image_input_mode: text
+auxiliary:
+  vision:
+    provider: aptos
+    model: <router-vision-model>
+    base_url: https://router.inference.aptoslabs.com/v1
+    fallback_chain: []
+fallback_providers: []
 ```
 
-For one run without a config change, use `hermes --provider aptos -m glm-5.3`.
+In `text` mode, Hermes describes an attached image with `vision_analyze` before sending its description to the main text model. The vision task uses its explicit model and gets the API key from the Aptos provider. Leave `auxiliary.vision.api_key`, `key_env` and `api_key_env` unset. Hermes treats a task configured with both a URL and a key as a custom provider. If you use `APTOS_INFERENCE_BASE_URL`, set the same URL in the vision block.
 
-Hermes sends side tasks to the main provider: session titles, context compression, image analysis and web-page summaries. When the main provider is `aptos`, Hermes does not try other providers that you are logged in to. To keep all model traffic on the router:
-
-- Do not add another provider to `fallback_providers` or to an `auxiliary.<task>` block. Hermes sends that task's content to the provider you name.
-- Do not add an `aptos` entry under `providers:` or `custom_providers:`. If the entry has its own `base_url`, Hermes uses that entry instead of the plugin settings. To use another router, set `APTOS_INFERENCE_BASE_URL`.
-- Keep `agent.image_input_mode: text`. `glm-5.3` reads text only. In `text` mode, Hermes describes each attached image with the `vision_analyze` tool. The plugin sends that call to the vision model of the router.
-
-The plugin finds the vision model in the model list of the router: the first model with `multimodal: true`. It reads the list over a verified connection. To choose the model yourself, set `APTOS_INFERENCE_VISION_MODEL=<vision-model>`. If the plugin finds no vision model, Hermes sends the image to `glm-5.3`, and the router refuses the request. The image does not go to another provider.
+For an existing profile, remove stale `model.base_url` and legacy `fallback_model` settings. Clear provider, endpoint, credential and fallback overrides under `delegation` or other `auxiliary.<task>` entries that point elsewhere. Remove competing `aptos` entries under `providers` or `custom_providers`. These settings can direct a task to a different endpoint. The CLI flags `--provider aptos -m glm-5.3` select the main model for one run. Image analysis still uses the profile's vision settings.
 
 ## Environment variables
 
@@ -44,10 +45,10 @@ The plugin finds the vision model in the model list of the router: the first mod
 | `APTOS_INFERENCE_BASE_URL` | the Aptos router | Another router. It must use `https` and the path `/v1`. |
 | `APTOS_INFERENCE_CONFIG_REPO` | `aptos-labs/confidential-model-router` | GitHub repository whose signed release the router must run. Add `@<tag>` to accept one release only. |
 | `APTOS_INFERENCE_RELEASE_DIGESTS` | none | Release digests to accept, separated by commas. The plugin refuses all other releases. |
-| `APTOS_INFERENCE_VISION_MODEL` | first `multimodal` model of the router | Model for `vision_analyze`. |
+| `APTOS_INFERENCE_VISION_MODEL` | first `multimodal` model of the router | Vision model suggested during automatic discovery. An explicit `auxiliary.vision.model` takes precedence. |
 | `APTOS_INFERENCE_USER_CACHE_SECRET` | `~/.aptos-inference/user_cache_secret` | Secret that separates your prompt cache from the cache of other users. If the file does not exist, the plugin makes it. The TypeScript SDK uses the same file. |
 
-Put these variables in `~/.hermes/.env`. Hermes 1.0.0 runs each chat in a gateway process in the background, and the plugin runs in that process. The gateway reads `~/.hermes/.env` again before each turn, so a change there applies to the next turn. A variable that you export in a shell does not reach a gateway that is already running.
+Put these variables in the active Hermes profile’s `.env`. With a multiplexed gateway, each served profile uses its own credentials, router settings and release policy. The generated cache secret lives under that profile’s home in `.aptos-inference/user_cache_secret`. A new client reads the current profile settings. If a cached client detects a change, it stops before sending. Restart the gateway or CLI to rebuild it. A router hostname change also requires a restart to refresh the hostname registry used by model probes.
 
 ## What the plugin checks
 

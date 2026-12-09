@@ -8,21 +8,33 @@ through a connection that is pinned to the attested router.
 from __future__ import annotations
 
 import logging
-import os
+from pathlib import Path
 from typing import Any
 
+import httpx
+from agent.secret_scope import (
+    UnscopedSecretError,
+    current_secret_scope_home,
+    get_secret_str,
+    serves_routed_profile,
+)
+from hermes_constants import get_hermes_home
 from providers.base import ProviderProfile
 
-from ._client import create_client, known_api_key, list_models, session_for
+from ._client import create_client, list_models, session_for
 from ._config import (
     API_KEY_ENV,
     BASE_URL_ENV,
+    CACHE_SECRET_ENV,
+    CONFIG_REPO_ENV,
+    DEFAULT_BASE_URL,
+    RELEASE_DIGESTS_ENV,
     VISION_MODEL_ENV,
     default_base_url,
     parse_base_url,
     router_for,
 )
-from ._errors import classify_api_error
+from ._errors import ConfigError, classify_api_error
 
 logger = logging.getLogger(__name__)
 
@@ -31,24 +43,57 @@ DEFAULT_MODEL = "glm-5.3"
 CONTEXT_WINDOW = 262144
 
 
+def _settings() -> dict[str, str]:
+    names = (API_KEY_ENV, BASE_URL_ENV, CACHE_SECRET_ENV, CONFIG_REPO_ENV, RELEASE_DIGESTS_ENV)
+    try:
+        return {name: get_secret_str(name) for name in names}
+    except UnscopedSecretError as error:
+        raise ConfigError("Aptos requests require an active Hermes profile") from error
+
+
+def _profile_home() -> str:
+    return current_secret_scope_home() or str(get_hermes_home())
+
+
+def _base_url(requested: str | None, env: dict[str, str]) -> str:
+    configured = default_base_url(env)
+    if requested and env[BASE_URL_ENV]:
+        if parse_base_url(str(requested)) == parse_base_url(configured):
+            return configured
+        raise ConfigError(f"the requested router differs from {BASE_URL_ENV} for this profile")
+    return str(requested or configured)
+
+
 class AptosProfile(ProviderProfile):
     """Provider profile whose clients verify the router before the first request."""
 
     def create_client(self, **client_kwargs: Any) -> Any:
-        base_url = str(client_kwargs.pop("base_url", None) or self.base_url)
+        env = _settings()
+        home = _profile_home()
+        base_url = _base_url(client_kwargs.pop("base_url", None), env)
         api_key = str(client_kwargs.pop("api_key", None) or "")
-        return create_client(base_url=base_url, api_key=api_key, **client_kwargs)
 
-    def _runtime_base_url(self) -> str:
-        """`APTOS_INFERENCE_BASE_URL` at call time, as Hermes reads it, else the profile URL."""
-        return os.environ.get(BASE_URL_ENV, "").strip() or self.base_url
+        def check_profile(_request: httpx.Request) -> None:
+            # Hermes can reuse a client across turns, including its credential and trust policy.
+            if _profile_home() != home or _settings() != env:
+                raise ConfigError("Aptos profile settings changed. Restart the gateway or CLI.")
+
+        return create_client(
+            base_url=base_url,
+            api_key=api_key,
+            environ=env,
+            cache_home=Path(home) if serves_routed_profile() else None,
+            check_profile=check_profile,
+            **client_kwargs,
+        )
 
     def fetch_models(
         self, *, api_key: str | None = None, base_url: str | None = None, timeout: float = 8.0
     ) -> list[str] | None:
         try:
-            router = router_for(base_url or self._runtime_base_url())
-            key = api_key or known_api_key(router, os.environ)
+            env = _settings()
+            router = router_for(_base_url(base_url, env), env)
+            key = api_key or env[API_KEY_ENV]
             if not key:
                 logger.debug("%s: no API key, so no model list", self.name)
                 return None
@@ -74,12 +119,13 @@ class AptosProfile(ProviderProfile):
         return CONTEXT_WINDOW
 
     def default_vision_model(self) -> str | None:
-        configured = os.environ.get(VISION_MODEL_ENV, "").strip()
+        configured = get_secret_str(VISION_MODEL_ENV).strip()
         if configured:
             return configured
         try:
-            router = router_for(self._runtime_base_url())
-            key = known_api_key(router, os.environ)
+            env = _settings()
+            router = router_for(default_base_url(env), env)
+            key = env[API_KEY_ENV]
             if not key:
                 logger.debug("%s: no API key, so no vision model", self.name)
                 return None
@@ -95,14 +141,18 @@ class AptosProfile(ProviderProfile):
 
 def build_profile() -> AptosProfile:
     """Build the profile. `APTOS_INFERENCE_BASE_URL` replaces the router URL."""
-    base_url = default_base_url()
+    try:
+        base_url = default_base_url({BASE_URL_ENV: get_secret_str(BASE_URL_ENV)})
+    except UnscopedSecretError:
+        # Discovery can run before the gateway binds a home. Use only the public default.
+        base_url = DEFAULT_BASE_URL
     host, _ = parse_base_url(base_url)
     return AptosProfile(
         name=PROVIDER_NAME,
         display_name="Aptos confidential inference",
         description="Attested router. The plugin verifies the router and pins its TLS key.",
         env_vars=(API_KEY_ENV,),
-        base_url=base_url,
+        base_url=DEFAULT_BASE_URL,
         base_url_env_var=BASE_URL_ENV,
         api_mode="chat_completions",
         auth_type="api_key",
