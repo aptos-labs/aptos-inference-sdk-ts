@@ -4,7 +4,7 @@ import { join } from "node:path";
 
 import { afterEach, beforeEach, expect, it } from "vitest";
 
-import { launchdPlist, managerState, ServiceError, servicePaths, systemdUnit, writePrivate, type Runner } from "../src/service.js";
+import { launchdPlist, managerState, ServiceError, servicePaths, systemdUnit, unload, writePrivate, type Runner } from "../src/service.js";
 
 let root: string;
 
@@ -61,4 +61,19 @@ it("reads why a service does not run", () => {
   expect(managerState("launchd", notLoaded)).toEqual({ running: false, text: "not loaded in launchd" });
   const systemd: Runner = () => "ActiveState=activating\nSubState=auto-restart\nMainPID=0\nExecMainStatus=1\n";
   expect(managerState("systemd", systemd)).toEqual({ running: false, text: "activating/auto-restart, last exit status 1" });
+});
+
+it("propagates service manager and stop errors while ignoring confirmed absent services", () => {
+  const unavailable: Runner = () => { throw new ServiceError("service manager is unavailable"); };
+  for (const kind of ["launchd", "systemd"] as const) expect(() => unload(kind, unavailable)).toThrow("unavailable");
+  const missing: Runner = () => { throw new ServiceError('Could not find service "com.aptoslabs.inference-proxy" in domain for user'); };
+  expect(() => unload("launchd", missing)).not.toThrow();
+  const calls: string[] = [];
+  const systemd: Runner = (_program, args) => {
+    calls.push(args[1]!);
+    if (args[1] === "show") return "LoadState=loaded\nActiveState=active\nUnitFileState=enabled";
+    throw new ServiceError("failed to stop");
+  };
+  expect(() => unload("systemd", systemd)).toThrow("failed to stop");
+  expect(calls).toEqual(["show", "stop"]);
 });

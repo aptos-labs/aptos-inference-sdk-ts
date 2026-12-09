@@ -111,7 +111,7 @@ aptos-inference-proxy service token
 1. It verifies the router and checks the API key with a model list request.
 2. It stores the key and a local token in a directory that only your user can read.
 3. It starts `serve` as a service on port `3301`, or on the port that you give with `--port`.
-4. It waits until the service answers, then prints the endpoints.
+4. It checks the model list over a direct loopback connection. The installer and service use the local token to sign a fresh challenge and its reply. The installer prints the endpoints once the service answers.
 
 Configure the tool with these values:
 
@@ -125,8 +125,8 @@ The tool gets the token, not the router API key. The service accepts only the to
 
 | Command | Description |
 | --- | --- |
-| `service install` | Installs the service, or updates it. It takes `--port`, `--default-model`, `--api-key-file` and the connection options, and the service uses them each time it starts. An update keeps the token, so the tools that you configured continue to work. |
-| `service status` | Shows the state of the service and asks it for the model list. The exit status is 0 when the service answers. |
+| `service install` | Installs the service, or updates it. It takes `--port`, `--default-model`, `--api-key-file` and the connection options, and the service uses them each time it starts. An update keeps the token, so the tools that you configured continue to work. If the replacement fails to start or answer, the installer restores the previous configuration. |
+| `service status` | Shows the manager state and asks a running service for its model list using the same authenticated loopback check as install. The exit status is 0 when the service answers. |
 | `service token` | Prints the token. |
 | `service uninstall` | Stops the service and removes it, the stored key and the token. |
 

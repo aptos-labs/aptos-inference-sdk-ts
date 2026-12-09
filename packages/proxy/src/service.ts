@@ -2,9 +2,9 @@
 
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 
 export const LABEL = "com.aptoslabs.inference-proxy";
 export const UNIT = "aptos-inference-proxy.service";
@@ -73,6 +73,9 @@ export function makePrivateDirectory(path: string): void {
 }
 
 function xml(text: string): string {
+  if (/[^\t\n\r\u0020-\uD7FF\uE000-\uFFFD\u{10000}-\u{10FFFF}]/u.test(text)) {
+    throw new ServiceError("a value for the launchd definition contains an invalid XML character");
+  }
   return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&apos;");
 }
 
@@ -127,14 +130,20 @@ WantedBy=default.target
 /** Runs a command of the service manager and returns its output. */
 export type Runner = (program: string, args: readonly string[]) => string;
 
+class ManagerCommandError extends ServiceError {
+  constructor(message: string, readonly status: number | undefined, readonly stdout: string) {
+    super(message);
+  }
+}
+
 export const runCommand: Runner = (program, args) => {
   try {
     return execFileSync(program, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
   } catch (error) {
-    const failed = error as NodeJS.ErrnoException & { stderr?: string; status?: number };
+    const failed = error as NodeJS.ErrnoException & { stderr?: string; stdout?: string; status?: number };
     if (failed.code === "ENOENT") throw new ServiceError(`${program} is not installed, or it is not on PATH`);
-    const reason = (failed.stderr ?? "").trim() || `exit status ${failed.status ?? "unknown"}`;
-    throw new ServiceError(`${program} ${args.join(" ")} failed: ${reason}`);
+    const reason = (failed.stderr ?? "").trim() || (failed.stdout ?? "").trim() || `exit status ${failed.status ?? "unknown"}`;
+    throw new ManagerCommandError(`${program} ${args.join(" ")} failed: ${reason}`, failed.status, failed.stdout ?? "");
   }
 };
 
@@ -142,26 +151,65 @@ function launchdTarget(): string {
   return `gui/${userInfo().uid}`;
 }
 
-/** Starts the service from its definition file. A running instance stops first, so that it reads new settings. */
+/** A loaded launchd job or a systemd unit that should resume after a failed update. */
+export interface Registration {
+  started: boolean;
+  enabled: boolean;
+}
+
+/** Read the manager before changing files. Only the manager's positive "absent" result is ignored. */
+export function registration(kind: Manager, run: Runner = runCommand): Registration {
+  if (kind === "launchd") {
+    try {
+      run("launchctl", ["print", `${launchdTarget()}/${LABEL}`]);
+      return { started: true, enabled: false };
+    } catch (error) {
+      if (error instanceof ServiceError && error.message.includes(`Could not find service "${LABEL}"`)) {
+        return { started: false, enabled: false };
+      }
+      throw error;
+    }
+  }
+  let shown: string;
+  try {
+    shown = run("systemctl", ["--user", "show", UNIT, "--property=LoadState,ActiveState,UnitFileState"]);
+  } catch (error) {
+    if (!(error instanceof ManagerCommandError && error.status === 4 && /^LoadState=not-found$/m.test(error.stdout))) throw error;
+    shown = error.stdout;
+  }
+  const field = (name: string): string | undefined => new RegExp(`^${name}=(.*)$`, "m").exec(shown)?.[1];
+  const load = field("LoadState");
+  const active = field("ActiveState");
+  if (load === "not-found" && (active === undefined || active === "inactive")) return { started: false, enabled: false };
+  const unitFile = field("UnitFileState");
+  if (!load || !active || unitFile === undefined) throw new ServiceError(`systemctl could not read the state of ${UNIT}`);
+  return { started: active !== "inactive" && active !== "failed", enabled: unitFile === "enabled" || unitFile === "enabled-runtime" };
+}
+
+/** Start the staged definition. Keep systemd's login configuration until the service is healthy. */
 export function load(kind: Manager, paths: ServicePaths, run: Runner = runCommand): void {
   if (kind === "launchd") {
-    unload(kind, run);
     run("launchctl", ["bootstrap", launchdTarget(), paths.definition]);
     return;
   }
-  run("systemctl", ["--user", "daemon-reload"]);
-  run("systemctl", ["--user", "enable", UNIT]);
-  run("systemctl", ["--user", "restart", UNIT]);
+  forget(kind, run);
+  run("systemctl", ["--user", "start", UNIT]);
 }
 
-/** Stops the service and keeps it from starting at the next login. It is not an error when the service is not loaded. */
+export function stop(kind: Manager, run: Runner = runCommand): void {
+  if (kind === "launchd") run("launchctl", ["bootout", `${launchdTarget()}/${LABEL}`]);
+  else run("systemctl", ["--user", "stop", UNIT]);
+}
+
+export function enable(kind: Manager, enabled: boolean, run: Runner = runCommand): void {
+  if (kind === "systemd") run("systemctl", ["--user", enabled ? "enable" : "disable", UNIT]);
+}
+
+/** Stop first. A failed stop leaves the credential files and login configuration intact. */
 export function unload(kind: Manager, run: Runner = runCommand): void {
-  try {
-    if (kind === "launchd") run("launchctl", ["bootout", `${launchdTarget()}/${LABEL}`]);
-    else run("systemctl", ["--user", "disable", "--now", UNIT]);
-  } catch (error) {
-    if (!(error instanceof ServiceError) || error.message.includes("is not installed")) throw error;
-  }
+  const prior = registration(kind, run);
+  if (prior.started) stop(kind, run);
+  if (prior.enabled) enable(kind, false, run);
 }
 
 /** After an uninstall, systemd still knows the unit until it reloads. */
@@ -217,6 +265,7 @@ export function lingers(run: Runner = runCommand): boolean | undefined {
 
 export interface ServiceSettings {
   port: number;
+  signedProbe: boolean;
 }
 
 export function readSettings(paths: ServicePaths): ServiceSettings | undefined {
@@ -224,7 +273,40 @@ export function readSettings(paths: ServicePaths): ServiceSettings | undefined {
   const parsed: unknown = JSON.parse(readFileSync(paths.settings, "utf8"));
   const port = typeof parsed === "object" && parsed !== null && "port" in parsed ? parsed.port : undefined;
   if (typeof port !== "number") throw new ServiceError(`${paths.settings} names no port: install the service again`);
-  return { port };
+  return { port, signedProbe: parsed !== null && typeof parsed === "object" && "signedProbe" in parsed && parsed.signedProbe === true };
+}
+
+/** Keep private copies on the destination filesystem so applying and reverting use atomic renames. */
+export class StagedServiceFiles {
+  private files: { path: string; directory: string; existed: boolean; applied: boolean }[] = [];
+
+  add(path: string, content: string): void {
+    const directory = mkdtempSync(join(dirname(path), ".aptos-proxy-stage-"));
+    const file = { path, directory, existed: existsSync(path), applied: false };
+    this.files.push(file);
+    if (file.existed) copyFileSync(path, join(directory, "previous"));
+    writeFileSync(join(directory, "next"), content, { mode: 0o600 });
+  }
+
+  apply(): void {
+    for (const file of this.files) {
+      renameSync(join(file.directory, "next"), file.path);
+      file.applied = true;
+    }
+  }
+
+  restore(): void {
+    for (const file of this.files) {
+      if (!file.applied) continue;
+      if (file.existed) renameSync(join(file.directory, "previous"), file.path);
+      else rmSync(file.path, { force: true });
+      file.applied = false;
+    }
+  }
+
+  close(): void {
+    for (const file of this.files) rmSync(file.directory, { recursive: true, force: true });
+  }
 }
 
 /** Removes the definition and the directory with the key and the token. Returns the paths it removed. */

@@ -2,7 +2,7 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type AddressInfo } from "node:net";
 import { constants, tmpdir } from "node:os";
 import { dirname, join, sep } from "node:path";
@@ -14,8 +14,11 @@ import { SecureClient, type SecureClientOptions, type Transport, type Verificati
 import { isObject } from "./chat.js";
 import { LaunchError, planLaunch, TOOLS, type LaunchPlan, type Tool } from "./launch.js";
 import { createProxy, type ProxyOptions } from "./server.js";
+import { acquireServiceLock } from "./service-lock.js";
+import { probeModels } from "./service-probe.js";
 import {
   DEFAULT_PORT,
+  enable,
   forget,
   launchdPlist,
   lingers,
@@ -25,15 +28,19 @@ import {
   managerState,
   newToken,
   readSettings,
+  registration,
   removeFiles,
   ServiceError,
   servicePaths,
+  StagedServiceFiles,
+  stop,
   systemdUnit,
   UNIT,
   unload,
   writePrivate,
   type Manager,
   type ServicePaths,
+  type ServiceSettings,
 } from "./service.js";
 import { UsageTally } from "./usage.js";
 
@@ -149,8 +156,10 @@ function parsePort(values: Values): number {
 }
 
 /** Prints every request, or with --quiet only the requests that fail. */
-function requestLog(values: Values): (line: string, status: number) => void {
-  return values.quiet === true ? (line, status) => void (status >= 400 && console.error(line)) : (line) => console.error(line);
+function requestLog(values: Values): NonNullable<ProxyOptions["log"]> {
+  return (line, _status, failed) => {
+    if (!values.quiet || failed) console.error(line);
+  };
 }
 
 /** Reads the token file, or makes it with a new token. */
@@ -203,7 +212,10 @@ function readApiKey(values: Values): string {
 async function listModels(client: SecureClient): Promise<string[]> {
   const response = await client.fetch(`${client.baseURL}/models`);
   if (!response.ok) throw new CliError(`the router refused the model list request with status ${response.status}: check the API key`);
-  const body: unknown = await response.json();
+  return modelIds(await response.json());
+}
+
+function modelIds(body: unknown): string[] {
   const entries = isObject(body) && Array.isArray(body.data) ? body.data : [];
   return entries.flatMap((entry) => (isObject(entry) && typeof entry.id === "string" ? [entry.id] : []));
 }
@@ -357,14 +369,7 @@ function storedToken(paths: ServicePaths): string {
 
 /** Asks the service for the model list. A reply checks the port, the token, the stored key and the router. */
 async function askService(port: number, token: string, timeoutMs: number): Promise<string[]> {
-  const response = await fetch(`http://127.0.0.1:${port}/v1/models`, {
-    headers: { authorization: `Bearer ${token}` },
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-  if (!response.ok) throw new CliError(`the service answered the model list request with status ${response.status}`);
-  const body: unknown = await response.json();
-  const entries = isObject(body) && Array.isArray(body.data) ? body.data : [];
-  return entries.flatMap((entry) => (isObject(entry) && typeof entry.id === "string" ? [entry.id] : []));
+  return modelIds(await probeModels(port, token, timeoutMs));
 }
 
 /** Waits for the service to answer. It verifies the router when it starts, which takes a few seconds. */
@@ -384,10 +389,8 @@ async function serviceInstall(values: Values): Promise<number> {
   const kind = manager();
   const port = parsePort(values);
   if (port === 0) throw new CliError("the service needs a fixed port: pass --port with a number from 1 to 65535");
-  const command = (paths: ServicePaths): string[] => serviceCommand(values, paths, port);
   const paths = servicePaths(kind);
-  // Find a problem with the program path before anything changes.
-  command(paths);
+  const replacement = definition(kind, serviceCommand(values, paths, port), paths);
   const apiKey = readApiKey(values);
   const { client } = await connect({ ...clientOptions(values), apiKey });
   try {
@@ -395,28 +398,74 @@ async function serviceInstall(values: Values): Promise<number> {
   } finally {
     client.reset();
   }
-  // A service from an earlier install holds the port. Stop it before the check.
-  unload(kind);
-  if (!(await portIsFree(port))) {
-    // Start the earlier service again: the install changes nothing.
-    if (existsSync(paths.definition)) load(kind, paths);
-    throw new CliError(`port ${port} is in use: pass --port with a free port`);
+  const prior = registration(kind);
+  if (prior.started && !existsSync(paths.definition)) throw new ServiceError(`a service is already loaded without ${paths.definition}`);
+  const priorToken = existsSync(paths.token) ? readFileSync(paths.token, "utf8").trim() : "";
+  const kept = /^[\x21-\x7e]+$/.test(priorToken);
+  const token = kept ? priorToken : newToken();
+  let priorSettings: ServiceSettings | undefined;
+  if (prior.started) {
+    // Reinstall can repair damaged settings; the original definition can still restart the job.
+    try {
+      priorSettings = readSettings(paths);
+    } catch {
+      // Its definition can still be restored and checked through the manager.
+    }
   }
-  makePrivateDirectory(paths.directory);
-  writePrivate(paths.apiKey, `${apiKey}\n`);
-  const kept = existsSync(paths.token) && /^[\x21-\x7e]+$/.test(readFileSync(paths.token, "utf8").trim());
-  if (!kept) writePrivate(paths.token, `${newToken()}\n`);
-  writePrivate(paths.settings, `${JSON.stringify({ port })}\n`);
-  mkdirSync(dirname(paths.definition), { recursive: true });
-  writeFileSync(paths.definition, definition(kind, command(paths), paths));
-  load(kind, paths);
+  const busy = (): CliError => new CliError(`port ${port} is in use: pass --port with a free port`);
+  if (priorSettings?.port !== port && !(await portIsFree(port))) throw busy();
+
   let models: string[];
+  const existingDirectory = existsSync(paths.directory);
+  makePrivateDirectory(paths.directory);
+  const files = new StagedServiceFiles();
+  let installed = false;
+  let keepBackups = false;
   try {
-    models = await waitForService(port, storedToken(paths), 60_000);
-  } catch (error) {
-    console.error(`the service was installed, but it does not answer: ${error instanceof Error ? error.message : String(error)}`);
-    console.error(logHint(kind, paths));
-    return 1;
+    mkdirSync(dirname(paths.definition), { recursive: true });
+    files.add(paths.apiKey, `${apiKey}\n`);
+    if (!kept) files.add(paths.token, `${token}\n`);
+    files.add(paths.settings, `${JSON.stringify({ port, signedProbe: true })}\n`);
+    files.add(paths.definition, replacement);
+    if (prior.started) stop(kind);
+    let startAttempted = false;
+    try {
+      if (!(await portIsFree(port))) throw busy();
+      files.apply();
+      startAttempted = true;
+      load(kind, paths);
+      models = await waitForService(port, token, 60_000);
+      if (!prior.enabled) enable(kind, true);
+      installed = true;
+    } catch (error) {
+      try {
+        if (startAttempted) {
+          const current = registration(kind);
+          if (current.started) stop(kind);
+          if (!prior.enabled && current.enabled) enable(kind, false);
+        }
+        files.restore();
+        if (prior.started) {
+          load(kind, paths);
+          if (priorSettings?.signedProbe && kept) {
+            await waitForService(priorSettings.port, priorToken, 60_000);
+          } else if (!registration(kind).started) {
+            throw new ServiceError("the previous service did not restart");
+          }
+        } else if (startAttempted) {
+          forget(kind);
+        }
+      } catch (rollbackError) {
+        keepBackups = true;
+        throw new ServiceError(`install failed (${String(error)}); restoring the previous service also failed (${String(rollbackError)}). Staged files remain beside the service files. ${logHint(kind, paths)}`);
+      }
+      throw new ServiceError(`${error instanceof Error ? error.message : String(error)}. ${logHint(kind, paths)}`);
+    }
+  } finally {
+    if (!keepBackups) {
+      files.close();
+      if (!installed && !existingDirectory) rmdirSync(paths.directory);
+    }
   }
   console.error(`the service runs on port ${port} and serves: ${models.join(", ")}`);
   console.error(`OpenAI format:    http://127.0.0.1:${port}/v1`);
@@ -451,7 +500,12 @@ async function serviceStatus(): Promise<number> {
     console.error("the service is not installed: run aptos-inference-proxy service install");
     return 1;
   }
-  console.error(`service: ${managerState(kind).text}, port ${settings.port}`);
+  const state = managerState(kind);
+  console.error(`service: ${state.text}, port ${settings.port}`);
+  if (!state.running) {
+    console.error(logHint(kind, paths));
+    return 1;
+  }
   let answers = false;
   try {
     console.error(`answers: the router serves ${(await askService(settings.port, storedToken(paths), 30_000)).join(", ")}`);
@@ -466,8 +520,14 @@ async function serviceStatus(): Promise<number> {
 async function service(values: Values, args: string[]): Promise<number> {
   const [action, ...extra] = args;
   if (extra.length > 0) throw new CliError(`service ${action ?? ""} takes no more arguments: ${extra.join(" ")}`);
-  if (action === "install") return serviceInstall(values);
-  if (action === "uninstall") return serviceUninstall();
+  if (action === "install" || action === "uninstall") {
+    const release = acquireServiceLock(servicePaths(manager()).directory);
+    try {
+      return action === "install" ? await serviceInstall(values) : serviceUninstall();
+    } finally {
+      release();
+    }
+  }
   if (action === "status") return serviceStatus();
   if (action === "token") {
     console.log(storedToken(servicePaths(manager())));

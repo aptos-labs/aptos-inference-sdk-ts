@@ -1,11 +1,13 @@
 import { once } from "node:events";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { createServer, type Server } from "node:http";
+import { createServer, globalAgent, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+
+import { createProxy } from "../src/server.js";
 
 const router = vi.hoisted(() => ({
   respond: (_url: string): Response => new Response("{}"),
@@ -194,10 +196,20 @@ it("prints only the requests that fail with --quiet", async () => {
     await (await fetch(`${origin}/v1/responses`, init)).text();
     router.respond = () => new Response(JSON.stringify({ error: { message: "busy" } }), { status: 503 });
     await (await fetch(`${origin}/v1/responses`, init)).text();
+    router.respond = () => new Response("data: [DONE]\n\n");
+    const response = await fetch(`${origin}/v1/responses`, {
+      ...init, body: JSON.stringify({ model: "glm-5.3", input: "private test content", stream: true }),
+    });
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain("response.failed");
     signal("SIGTERM", before);
   });
   expect(code).toBe(0);
-  expect(printed.filter((line) => line.startsWith("POST /v1/responses"))).toEqual([expect.stringMatching(/^POST \/v1\/responses 503 /)]);
+  expect(printed.filter((line) => line.startsWith("POST /v1/responses"))).toEqual([
+    expect.stringMatching(/^POST \/v1\/responses 503 /),
+    expect.stringMatching(/^POST \/v1\/responses 200 .* failed$/),
+  ]);
+  expect(printed.join("\n")).not.toContain("private test content");
 });
 
 it("holds the router API key and accepts only the token with --api-key-file and --token-file", async () => {
@@ -228,9 +240,25 @@ it.each(["--api-key-file", "--token-file"])("refuses %s without the other file",
 });
 
 /** Puts a stand-in for launchctl, systemctl or loginctl on PATH. It records its arguments and prints `reply`. */
-function serviceManager(name: string, reply = ""): void {
+function serviceManager(name: string, reply = "", onCall = ""): void {
   const calls = JSON.stringify(join(root, "calls"));
-  tool(name, `require("node:fs").appendFileSync(${calls}, [${JSON.stringify(name)}, ...process.argv.slice(2)].join(" ") + "\\n"); process.stdout.write(${JSON.stringify(reply)});`);
+  const loaded = JSON.stringify(join(root, "loaded"));
+  tool(name, `
+    const fs = require("node:fs");
+    const args = process.argv.slice(2);
+    fs.appendFileSync(${calls}, [${JSON.stringify(name)}, ...args].join(" ") + "\\n");
+    ${onCall}
+    if (args[0] === "print" && !fs.existsSync(${loaded})) {
+      console.error('Could not find service "com.aptoslabs.inference-proxy"');
+      process.exit(113);
+    }
+    if (args.includes("bootstrap") || args.includes("start")) fs.writeFileSync(${loaded}, "");
+    if (args.includes("bootout") || args.includes("stop")) fs.rmSync(${loaded}, {force: true});
+    if (args.includes("--property=LoadState,ActiveState,UnitFileState")) {
+      console.log(fs.existsSync(${loaded}) ? "LoadState=loaded\\nActiveState=active\\nUnitFileState=disabled" : "LoadState=not-found");
+      if (!fs.existsSync(${loaded})) process.exitCode = 4;
+    } else process.stdout.write(${JSON.stringify(reply)});
+  `);
 }
 
 function managerCalls(): string[] {
@@ -245,15 +273,16 @@ async function freePort(): Promise<number> {
   return port;
 }
 
-/** Answers the model list for the token in the token file, as the installed service does. */
-function fakeService(port: number, tokenFile: string): void {
-  const server = createServer((req, res) => {
-    const ok = req.headers.authorization === `Bearer ${readFileSync(tokenFile, "utf8").trim()}`;
-    res.writeHead(ok ? 200 : 401, { "content-type": "application/json" });
-    res.end(JSON.stringify(ok ? { data: [{ id: "glm-5.3" }] } : { error: { message: "wrong token" } }));
+/** Stand in for the service manager's child using the real local proxy and a fixture router. */
+function fakeService(port: number, tokenFile: string): Server {
+  const proxy = createProxy({
+    session: { token: readFileSync(tokenFile, "utf8").trim(), apiKey: "fixture-router-key" },
+    upstream: {
+      baseURL: "https://router.example/v1",
+      fetch: async () => new Response(JSON.stringify({ data: [{ id: "glm-5.3" }] })),
+    },
   });
-  server.listen(port, "127.0.0.1");
-  router.servers.push(server);
+  return proxy.listen(port, "127.0.0.1");
 }
 
 it("installs, reports and removes a launchd service", async () => {
@@ -276,16 +305,23 @@ it("installs, reports and removes a launchd service", async () => {
   const definition = readFileSync(plist, "utf8");
   expect(definition).toContain(`<string>${join(directory, "api-key")}</string>`);
   expect(definition).not.toContain("router-key");
-  expect(managerCalls()).toEqual([`launchctl bootout ${job}`, `launchctl bootout ${job}`, `launchctl bootstrap gui/${userInfo().uid} ${plist}`]);
+  expect(managerCalls()).toEqual([`launchctl print ${job}`, `launchctl bootstrap gui/${userInfo().uid} ${plist}`]);
   const token = readFileSync(join(directory, "token"), "utf8").trim();
   expect(printed.join("\n")).not.toContain(token);
   expect(printed).toContain("credential: the token that aptos-inference-proxy service token prints (a new token)");
 
   expect(await cli(["service", "token"])).toBe(0);
   expect(output).toEqual([token]);
+  const globalFetch = vi.spyOn(globalThis, "fetch");
+  const globalConnect = vi.spyOn(globalAgent, "createConnection");
   expect(await cli(["service", "status"])).toBe(0);
   expect(printed).toContain(`service: running (pid 42), port ${port}`);
   expect(printed).toContain("answers: the router serves glm-5.3");
+
+  expect(globalFetch).not.toHaveBeenCalled();
+  expect(globalConnect).not.toHaveBeenCalled();
+  globalFetch.mockRestore();
+  globalConnect.mockRestore();
 
   // A new install keeps the token, so that configured tools keep working.
   for (const server of router.servers.splice(0)) server.close().closeAllConnections();
@@ -310,23 +346,23 @@ it("installs a systemd user service and warns that it stops at logout", async ()
   const directory = join(root, "config", "aptos-inference-proxy");
   const unit = join(root, "config", "systemd", "user", "aptos-inference-proxy.service");
   const code = await cli(["service", "install", "--port", String(port), "--release-digest", 'a"b%c$d'], async () => {
-    await vi.waitFor(() => expect(managerCalls()).toContain("systemctl --user restart aptos-inference-proxy.service"), 4000);
+    await vi.waitFor(() => expect(managerCalls()).toContain("systemctl --user start aptos-inference-proxy.service"), 4000);
     fakeService(port, join(directory, "token"));
   });
   expect(code).toBe(0);
   expect(readFileSync(unit, "utf8")).toContain(`"--release-digest" "a\\"b%%c$$d"`);
   expect(managerCalls()).toEqual([
-    "systemctl --user disable --now aptos-inference-proxy.service",
+    "systemctl --user show aptos-inference-proxy.service --property=LoadState,ActiveState,UnitFileState",
     "systemctl --user daemon-reload",
+    "systemctl --user start aptos-inference-proxy.service",
     "systemctl --user enable aptos-inference-proxy.service",
-    "systemctl --user restart aptos-inference-proxy.service",
     `loginctl show-user ${userInfo().username} --property=Linger --value`,
   ]);
   expect(printed).toContain("log: journalctl --user -u aptos-inference-proxy.service");
   expect(printed.at(-1)).toContain("sudo loginctl enable-linger $USER");
 });
 
-it("refuses a port that another program holds and starts the earlier service again", async () => {
+it("refuses an occupied port without starting a previously unloaded service", async () => {
   Object.defineProperty(process, "platform", { value: "darwin" });
   serviceManager("launchctl");
   const agents = join(root, "home", "Library", "LaunchAgents");
@@ -334,17 +370,139 @@ it("refuses a port that another program holds and starts the earlier service aga
   mkdirSync(agents, { recursive: true });
   writeFileSync(plist, "earlier install");
   const port = await freePort();
-  fakeService(port, join(root, "token"));
+  const occupied = createServer().listen(port, "127.0.0.1");
+  router.servers.push(occupied);
   expect(await cli(["service", "install", "--port", String(port)])).toBe(1);
   expect(printed.at(-1)).toBe(`port ${port} is in use: pass --port with a free port`);
   expect(readFileSync(plist, "utf8")).toBe("earlier install");
-  expect(existsSync(join(root, "home", "Library", "Application Support"))).toBe(false);
+  expect(existsSync(join(root, "home", "Library", "Application Support", "aptos-inference-proxy"))).toBe(false);
   const job = `gui/${userInfo().uid}/com.aptoslabs.inference-proxy`;
-  expect(managerCalls()).toEqual([`launchctl bootout ${job}`, `launchctl bootout ${job}`, `launchctl bootstrap gui/${userInfo().uid} ${plist}`]);
+  expect(managerCalls()).toEqual([`launchctl print ${job}`]);
 });
 
 it("refuses to install a service on Windows", async () => {
   Object.defineProperty(process, "platform", { value: "win32" });
   expect(await cli(["service", "install"])).toBe(1);
   expect(printed.at(-1)).toMatch(/^service supports macOS and Linux, not win32/);
+});
+
+it("checks manager state and listener identity before reporting a healthy service", async () => {
+  Object.defineProperty(process, "platform", { value: "darwin" });
+  const home = join(root, "home", "Library");
+  const directory = join(home, "Application Support", "aptos-inference-proxy");
+  mkdirSync(directory, { recursive: true });
+  mkdirSync(join(home, "LaunchAgents"), { recursive: true });
+  writeFileSync(join(home, "LaunchAgents", "com.aptoslabs.inference-proxy.plist"), "fixture");
+  writeFileSync(join(directory, "token"), "fixture-local-token");
+  const requests: unknown[] = [];
+  const listener = createServer((req, res) => {
+    requests.push(req.headers);
+    res.end(JSON.stringify({ data: [] }));
+  }).listen(0, "127.0.0.1");
+  router.servers.push(listener);
+  await once(listener, "listening");
+  writeFileSync(join(directory, "service.json"), JSON.stringify({ port: (listener.address() as AddressInfo).port }));
+
+  writeFileSync(join(root, "loaded"), "");
+  serviceManager("launchctl", "state = not running");
+  expect(await cli(["service", "status"])).toBe(1);
+  expect(requests).toHaveLength(0);
+
+  serviceManager("launchctl", "state = running");
+  expect(await cli(["service", "status"])).toBe(1);
+  expect(printed.join("\n")).toContain("did not authenticate");
+  expect(requests).toHaveLength(1);
+  expect(JSON.stringify(requests)).not.toContain("fixture-local-token");
+});
+
+it("preserves the files when the manager cannot stop the service", async () => {
+  Object.defineProperty(process, "platform", { value: "darwin" });
+  const home = join(root, "home", "Library");
+  const directory = join(home, "Application Support", "aptos-inference-proxy");
+  const agents = join(home, "LaunchAgents");
+  const plist = join(agents, "com.aptoslabs.inference-proxy.plist");
+  mkdirSync(directory, { recursive: true });
+  mkdirSync(agents, { recursive: true });
+  writeFileSync(plist, "existing definition");
+  writeFileSync(join(directory, "api-key"), "existing-key");
+  writeFileSync(join(root, "loaded"), "");
+  serviceManager("launchctl", "", 'if (args.includes("bootout")) { console.error("Operation not permitted"); process.exit(1); }');
+
+  expect(await cli(["service", "uninstall"])).toBe(1);
+  expect(printed.at(-1)).toContain("Operation not permitted");
+  expect(readFileSync(plist, "utf8")).toBe("existing definition");
+  expect(readFileSync(join(directory, "api-key"), "utf8")).toBe("existing-key");
+});
+
+it.each([
+  { started: true, signedProbe: true },
+  { started: true, signedProbe: false },
+  { started: false, signedProbe: false },
+])("restores a failed update (previously started: $started, signed readiness: $signedProbe)", async ({ started, signedProbe }) => {
+  Object.defineProperty(process, "platform", { value: "linux" });
+  const config = join(root, "config");
+  vi.stubEnv("XDG_CONFIG_HOME", config);
+  const directory = join(config, "aptos-inference-proxy");
+  const units = join(config, "systemd", "user");
+  const unit = join(units, "aptos-inference-proxy.service");
+  mkdirSync(directory, { recursive: true });
+  mkdirSync(units, { recursive: true });
+  const oldPort = await freePort();
+  const settings = JSON.stringify(signedProbe ? { port: oldPort, signedProbe: true } : { port: oldPort });
+  writeFileSync(unit, "previous unit");
+  writeFileSync(join(directory, "api-key"), "previous-key");
+  writeFileSync(join(directory, "token"), "previous-token");
+  writeFileSync(join(directory, "service.json"), settings);
+  if (started) writeFileSync(join(root, "loaded"), "");
+  serviceManager("systemctl");
+  let port = await freePort();
+  while (port === oldPort) port = await freePort();
+  const restoredReplies: number[] = [];
+  const start = "systemctl --user start aptos-inference-proxy.service";
+  const now = Date.now.bind(Date);
+  const code = await cli(["service", "install", "--port", String(port)], async () => {
+    await vi.waitFor(() => expect(managerCalls()).toContain(start));
+    // Advance past the retry deadline only after the service receives its first readiness probe.
+    await new Promise<void>((resolve) => {
+      const server = createServer((_req, res) => {
+        vi.spyOn(Date, "now").mockImplementation(() => now() + 61_000);
+        res.writeHead(503).end();
+        resolve();
+      }).listen(port, "127.0.0.1");
+      router.servers.push(server);
+    });
+    if (signedProbe) {
+      await vi.waitFor(() => expect(managerCalls().filter((call) => call === start)).toHaveLength(2), 4000);
+      const restored = fakeService(oldPort, join(directory, "token"));
+      restored.on("request", (req, res) => {
+        res.once("finish", () => {
+          if (req.url === "/v1/models" && req.headers["x-aptos-service-probe"] && res.getHeader("x-aptos-service-probe")) {
+            restoredReplies.push(res.statusCode);
+          }
+        });
+      });
+    }
+  });
+
+  expect(code).toBe(1);
+  expect(restoredReplies).toEqual(signedProbe ? [200] : []);
+  expect(readFileSync(unit, "utf8")).toBe("previous unit");
+  expect(readFileSync(join(directory, "api-key"), "utf8")).toBe("previous-key");
+  expect(readFileSync(join(directory, "token"), "utf8")).toBe("previous-token");
+  expect(readFileSync(join(directory, "service.json"), "utf8")).toBe(settings);
+  expect(readdirSync(directory).sort()).toEqual(["api-key", "service.json", "token"]);
+  expect(managerCalls().filter((call) => call === start)).toHaveLength(started ? 2 : 1);
+  expect(existsSync(join(root, "loaded"))).toBe(started);
+  expect(managerCalls().some((call) => /systemctl --user (enable|disable) /.test(call))).toBe(false);
+});
+
+it("rejects invalid unit arguments before stopping an existing service", async () => {
+  Object.defineProperty(process, "platform", { value: "linux" });
+  vi.stubEnv("XDG_CONFIG_HOME", join(root, "config"));
+  serviceManager("systemctl");
+  writeFileSync(join(root, "loaded"), "");
+  expect(await cli(["service", "install", "--default-model", "two\nlines"])).toBe(1);
+  expect(printed.at(-1)).toContain("control character");
+  expect(managerCalls()).toEqual([]);
+  expect(existsSync(join(root, "loaded"))).toBe(true);
 });
