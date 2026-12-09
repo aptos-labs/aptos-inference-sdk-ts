@@ -162,6 +162,10 @@ export class SecureClient {
     this.enclave = parseEnclave(options.enclaveURL ?? DEFAULT_ENCLAVE);
     const transport = options.transport ?? "tls";
     if (transport !== "tls" && transport !== "ehbp") throw new OriginError("transport must be tls or ehbp");
+    // Bun replaces undici's Agent and never runs its connect.checkServerIdentity hook, so a tls pin would not be checked.
+    if (transport === "tls" && typeof process.versions.bun === "string") {
+      throw new OriginError("the tls transport needs Node.js: under Bun, use transport ehbp");
+    }
     this.transport = transport;
     if (options.relayURL !== undefined) {
       if (transport !== "ehbp") throw new OriginError("relayURL requires transport ehbp");
@@ -210,7 +214,7 @@ export class SecureClient {
     this.session = undefined;
     this.opening = undefined;
     if (previous?.kind === "tls") void previous.agent.close();
-    void this.relayDispatcher?.close();
+    if (this.relayDispatcher !== undefined) closeAgent(this.relayDispatcher);
     this.relayDispatcher = undefined;
   }
 
@@ -638,7 +642,7 @@ function rememberUsage(response: Response, value: Promise<string | undefined>): 
 
 function usageFrom(
   headers: IncomingHttpHeaders,
-  trailers: Record<string, string>,
+  trailers: Record<string, string> | undefined,
   stream: ReadableStream<Uint8Array>,
 ): { stream: ReadableStream<Uint8Array>; value: Promise<string | undefined> } {
   const immediate = headerValue(headers, USAGE_RESPONSE);
@@ -677,8 +681,14 @@ function usageFrom(
   return { stream: watched, value };
 }
 
-function trailerValue(trailers: Record<string, string>, name: string): string | undefined {
-  for (const [key, value] of Object.entries(trailers)) {
+/** Bun's undici has no `close` on its Agent. */
+function closeAgent(agent: Dispatcher): void {
+  if (typeof agent.close === "function") void agent.close();
+}
+
+/** Bun's undici returns no trailers. */
+function trailerValue(trailers: Record<string, string> | undefined, name: string): string | undefined {
+  for (const [key, value] of Object.entries(trailers ?? {})) {
     if (key.toLowerCase() === name && value !== "") return value;
   }
   return undefined;

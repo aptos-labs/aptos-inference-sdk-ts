@@ -82,6 +82,8 @@ If the router presents a different TLS key, the handshake fails before the reque
 
 Set `transport` to `"ehbp"` to encrypt each request body to the HPKE key in the attestation. `relayURL` is the HTTPS origin that receives the ciphertext. It defaults to `enclaveURL`, and it is accepted only when the transport is `"ehbp"`.
 
+Under Bun, set `transport` to `"ehbp"`. Bun does not run the TLS hook that checks the `tls` pin, so the client refuses `tls` there with an `OriginError`.
+
 ```ts
 new InferenceClient({
   transport: "ehbp",

@@ -1,0 +1,47 @@
+{
+  "name": "@aptos-labs/inference-opencode",
+  "version": "0.0.0",
+  "description": "OpenCode provider for the Aptos confidential inference router. It verifies the router inside OpenCode and sends each request to the attested router.",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/aptos-labs/aptos-inference-sdk-ts.git",
+    "directory": "packages/opencode"
+  },
+  "homepage": "https://github.com/aptos-labs/aptos-inference-sdk-ts/tree/main/packages/opencode#readme",
+  "bugs": {
+    "url": "https://github.com/aptos-labs/aptos-inference-sdk-ts/issues"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "publishConfig": {
+    "provenance": true
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "prepack": "pnpm build",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@ai-sdk/openai-compatible": "2.0.96",
+    "@aptos-labs/inference-sdk": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "24.10.1",
+    "typescript": "5.9.3",
+    "vitest": "5.1.0"
+  }
+}

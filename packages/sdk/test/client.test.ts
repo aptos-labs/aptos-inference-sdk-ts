@@ -7,7 +7,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { OriginError, RedirectRefusedError, ReleaseNotPinnedError, SessionClosedError } from "../src/errors.js";
 import { parseEnclave, sameOrigin } from "../src/origin.js";
-import { createTestClient } from "../src/secure-client.js";
+import { createTestClient, SecureClient } from "../src/secure-client.js";
 import { selfSigned } from "./certificate.js";
 
 const keys = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
@@ -95,6 +95,20 @@ describe("enclave URL", () => {
     const origin = "https://router.inference.aptoslabs.com";
     sameOrigin(new URL(`${origin}/v1/chat/completions`), origin);
     expect(() => sameOrigin(new URL(`${origin.replace("https://", "https://user:pw@")}/v1`), origin)).toThrow(OriginError);
+  });
+});
+
+describe("transport", () => {
+  it("refuses tls under Bun, which never runs the hook that checks the pin", () => {
+    Object.defineProperty(process.versions, "bun", { value: "1.4.5", configurable: true });
+    try {
+      expect(() => new SecureClient({ transport: "tls" })).toThrow("the tls transport needs Node.js: under Bun, use transport ehbp");
+      expect(() => new SecureClient()).toThrow(OriginError);
+      expect(new SecureClient({ transport: "ehbp" }).transport).toBe("ehbp");
+    } finally {
+      Reflect.deleteProperty(process.versions, "bun");
+    }
+    expect(new SecureClient({ transport: "tls" }).transport).toBe("tls");
   });
 });
 
