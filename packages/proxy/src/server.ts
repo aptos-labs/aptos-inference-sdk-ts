@@ -173,6 +173,7 @@ async function forward(x: Exchange): Promise<void> {
     // A string body lets the SDK client add the caller's prompt-cache secret.
     init.body = await readBody(x.req);
     init.headers = { authorization: x.authorization, "content-type": "application/json" };
+    if (x.options.usage !== undefined) x.options.usage.dispatched += 1;
   }
   const upstream = await x.options.upstream.fetch(x.options.upstream.baseURL + x.path.slice("/v1".length), init);
   if (!upstream.ok) x.note.failure = routerFailure(x, upstream);
@@ -194,17 +195,19 @@ async function forward(x: Exchange): Promise<void> {
 }
 
 async function messages(x: Exchange): Promise<void> {
-  const chat = messagesToChat(readJson(await readBody(x.req)));
+  const body = readJson(await readBody(x.req));
+  const chat = messagesToChat(body);
+  const omitThinking = isObject(body) && isObject(body.thinking) && body.thinking.display === "omitted";
   const requested = chat.model;
   const upstream = await post(x, chat);
   if (!upstream.ok) return relayError(x, upstream);
   if (chat.stream !== true) {
     const completion = parseCompletion(routerJson(await upstream.text(), "reply"));
     record(x, chat.model, completion.usage);
-    sendJson(x.res, 200, chatToMessage(completion, requested, chat.stop));
+    sendJson(x.res, 200, chatToMessage(completion, requested, chat.stop, omitThinking));
     return;
   }
-  const stream = new MessageStream(requested, chat.stop);
+  const stream = new MessageStream(requested, chat.stop, omitThinking);
   if (await relayStream(x, upstream, stream, PING)) record(x, chat.model, stream.usage);
 }
 
@@ -239,6 +242,7 @@ function post(x: Exchange, chat: ChatRequest): Promise<Response> {
   const name = chat.model.replace(/\[[^\]]*\]$/, "");
   chat.model = x.options.defaultModel !== undefined && /^claude-/i.test(name) ? x.options.defaultModel : name;
   x.note.model = chat.model;
+  if (x.options.usage !== undefined) x.options.usage.dispatched += 1;
   return x.options.upstream.fetch(`${x.options.upstream.baseURL}/chat/completions`, {
     method: "POST",
     headers: { authorization: x.authorization, "content-type": "application/json" },

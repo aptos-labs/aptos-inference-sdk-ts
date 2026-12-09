@@ -5,7 +5,6 @@ import {
   NO_USAGE,
   randomId,
   RequestError,
-  UpstreamError,
   type ChatCompletion,
   type ChatContentPart,
   type ChatDelta,
@@ -263,9 +262,9 @@ function toolInput(args: string): JsonObject {
 }
 
 /** Builds the Anthropic message for a non-streamed chat completion. */
-export function chatToMessage(completion: ChatCompletion, model: string, stops: readonly string[] = []): JsonObject {
+export function chatToMessage(completion: ChatCompletion, model: string, stops: readonly string[] = [], omitThinking = false): JsonObject {
   const content: JsonObject[] = [];
-  if (completion.reasoning !== "") content.push({ type: "thinking", thinking: completion.reasoning, signature: "" });
+  if (completion.reasoning !== "") content.push({ type: "thinking", thinking: omitThinking ? "" : completion.reasoning, signature: "" });
   if (completion.content !== "") content.push({ type: "text", text: completion.content });
   for (const call of completion.toolCalls) {
     content.push({ type: "tool_use", id: call.id, name: call.name, input: toolInput(call.arguments) });
@@ -282,13 +281,18 @@ export function chatToMessage(completion: ChatCompletion, model: string, stops: 
 }
 
 type OpenBlock = { kind: "thinking" } | { kind: "text" } | { kind: "tool"; tool: number };
+type ToolBlock = { kind: "tool"; index: number; id?: string; name?: string; args: string };
+type BufferedBlock = ToolBlock | { kind: "thinking" | "text"; text: string };
 
 /** Turns chat-completion stream deltas into Anthropic stream events. */
 export class MessageStream {
   private readonly id = randomId("msg");
   private open: OpenBlock | undefined;
   private index = -1;
-  private readonly tools = new Set<number>();
+  private readonly tools = new Map<number, ToolBlock>();
+  // The router can interleave calls by index. Keep the first call live and emit later
+  // blocks in arrival order once the router has finished all outstanding calls.
+  private readonly pending: BufferedBlock[] = [];
   private finishReason: string | undefined;
   private stopString: string | undefined;
   private totals: ChatUsage = NO_USAGE;
@@ -296,6 +300,7 @@ export class MessageStream {
   constructor(
     private readonly model: string,
     private readonly stops: readonly string[] = [],
+    private readonly omitThinking = false,
   ) {}
 
   /** True after the router sent a finish reason. */
@@ -326,29 +331,29 @@ export class MessageStream {
     if (delta.usage !== undefined) this.totals = delta.usage;
     if (delta.finishReason !== undefined) this.finishReason = delta.finishReason;
     if (delta.stopString !== undefined) this.stopString = delta.stopString;
-    if (delta.reasoning !== undefined) {
-      this.begin({ kind: "thinking" }, { type: "thinking", thinking: "", signature: "" }, events);
-      events.push(this.delta({ type: "thinking_delta", thinking: delta.reasoning }));
-    }
-    if (delta.content !== undefined) {
-      this.begin({ kind: "text" }, { type: "text", text: "" }, events);
-      events.push(this.delta({ type: "text_delta", text: delta.content }));
-    }
+    if (delta.reasoning !== undefined) this.acceptText("thinking", this.omitThinking ? "" : delta.reasoning, events);
+    if (delta.content !== undefined) this.acceptText("text", delta.content, events);
     for (const call of delta.toolCalls ?? []) {
-      if (!(this.open?.kind === "tool" && this.open.tool === call.index)) {
-        // Anthropic blocks are sequential: a closed block cannot receive more input.
-        if (this.tools.has(call.index)) throw new UpstreamError("the router interleaved the fragments of two tool calls");
-        this.tools.add(call.index);
-        const block = { type: "tool_use", id: call.id ?? randomId("toolu"), name: call.name ?? "", input: {} };
-        this.begin({ kind: "tool", tool: call.index }, block, events, true);
+      let block = this.tools.get(call.index);
+      if (block === undefined) {
+        block = { kind: "tool", index: call.index, args: "" };
+        this.tools.set(call.index, block);
+        this.pending.push(block);
       }
-      if (call.arguments !== undefined) events.push(this.delta({ type: "input_json_delta", partial_json: call.arguments }));
+      if (call.id !== undefined) block.id = call.id;
+      if (call.name !== undefined) block.name = call.name;
+      block.args += call.arguments ?? "";
+      if (block === this.pending[0] && block.id !== undefined && block.name !== undefined) this.emitTool(block, events);
     }
     return events;
   }
 
   finish(): SseEvent[] {
     const events: SseEvent[] = [];
+    for (const block of this.pending) {
+      if (block.kind === "tool") this.emitTool(block, events);
+      else this.emitText(block.kind, block.text, events);
+    }
     this.close(events);
     events.push({
       event: "message_delta",
@@ -366,6 +371,38 @@ export class MessageStream {
     return [{ event: "error", data: anthropicError(502, message) }];
   }
 
+  private acceptText(kind: "thinking" | "text", text: string, events: SseEvent[]): void {
+    if (this.pending.length === 0) {
+      this.emitText(kind, text, events);
+      return;
+    }
+    const last = this.pending.at(-1);
+    if (last?.kind === kind) last.text += text;
+    else this.pending.push({ kind, text });
+  }
+
+  private emitText(kind: "thinking" | "text", text: string, events: SseEvent[]): void {
+    if (kind === "thinking") {
+      if (this.omitThinking && this.open?.kind === kind) return;
+      this.begin({ kind }, { type: "thinking", thinking: "", signature: "" }, events);
+      events.push(this.delta({ type: "thinking_delta", thinking: text }));
+    } else {
+      this.begin({ kind }, { type: "text", text: "" }, events);
+      events.push(this.delta({ type: "text_delta", text }));
+    }
+  }
+
+  private emitTool(call: ToolBlock, events: SseEvent[]): void {
+    if (this.open?.kind !== "tool" || this.open.tool !== call.index) {
+      const block = { type: "tool_use", id: call.id ?? randomId("toolu"), name: call.name ?? "", input: {} };
+      this.begin({ kind: "tool", tool: call.index }, block, events, true);
+    }
+    if (call.args !== "") {
+      events.push(this.delta({ type: "input_json_delta", partial_json: call.args }));
+      call.args = "";
+    }
+  }
+
   private begin(next: OpenBlock, block: JsonObject, events: SseEvent[], always = false): void {
     if (!always && this.open?.kind === next.kind) return;
     this.close(events);
@@ -376,6 +413,7 @@ export class MessageStream {
 
   private close(events: SseEvent[]): void {
     if (this.open === undefined) return;
+    if (this.omitThinking && this.open.kind === "thinking") events.push(this.delta({ type: "signature_delta", signature: "" }));
     this.open = undefined;
     events.push({ event: "content_block_stop", data: { type: "content_block_stop", index: this.index } });
   }

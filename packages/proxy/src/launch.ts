@@ -57,13 +57,13 @@ export const PROVIDER_SWITCHES = [
  * the same API. A Claude host, such as the Claude desktop app, sets the last two for the sessions
  * it starts. With them, Claude Code 2.1.331 sends the host's credential in place of the session token.
  */
-export const NOT_INHERITED = [
+const NOT_INHERITED = new Set<string>([
   "APTOS_INFERENCE_API_KEY",
   "ANTHROPIC_API_KEY",
   "ANTHROPIC_AUTH_TOKEN",
   "CLAUDE_CODE_ENTRYPOINT",
   "CLAUDE_CODE_SDK_HAS_HOST_AUTH_REFRESH",
-] as const;
+]);
 
 /** The user's `NO_PROXY` entries and the loopback host: an HTTP proxy must not get the tool's requests to this proxy. */
 function noProxy(env: NodeJS.ProcessEnv): { NO_PROXY: string; no_proxy: string } {
@@ -75,7 +75,10 @@ function noProxy(env: NodeJS.ProcessEnv): { NO_PROXY: string; no_proxy: string }
 
 function inherited(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const out: NodeJS.ProcessEnv = { ...env, ...noProxy(env) };
-  for (const name of NOT_INHERITED) delete out[name];
+  for (const name of Object.keys(out)) {
+    // Windows preserves the spelling of environment keys but looks them up case-insensitively.
+    if (NOT_INHERITED.has(process.platform === "win32" ? name.toUpperCase() : name)) delete out[name];
+  }
   return out;
 }
 

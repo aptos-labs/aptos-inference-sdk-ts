@@ -10,6 +10,8 @@ interface ModelTotals {
 /** Token counts per model for the requests the proxy translated. It keeps counts only, never content. */
 export class UsageTally {
   private readonly models = new Map<string, ModelTotals>();
+  /** Model requests dispatched to the upstream, including ones the caller later cancels. */
+  dispatched = 0;
   /** Requests that the proxy refused because their credential was missing or wrong. */
   refused = 0;
   /** Requests that ended with an error of the router or the proxy. They are not in the token counts. */

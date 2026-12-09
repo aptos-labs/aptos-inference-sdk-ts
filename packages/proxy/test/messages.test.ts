@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { RequestError, UpstreamError, type ChatCompletion } from "../src/chat.js";
+import { RequestError, type ChatCompletion } from "../src/chat.js";
 import { anthropicError, chatToMessage, MessageStream, messagesToChat } from "../src/messages.js";
 
 const usage = { promptTokens: 100, cachedTokens: 60, completionTokens: 7, reasoningTokens: 3 };
@@ -318,11 +318,28 @@ describe("MessageStream", () => {
     expect(stream.complete).toBe(false);
   });
 
-  it("refuses tool call fragments that return to a closed block", () => {
+  it("serializes interleaved parallel calls without interrupting the first call", () => {
     const stream = new MessageStream("m");
-    stream.push({ toolCalls: [{ index: 0, id: "a", name: "A" }] });
-    stream.push({ toolCalls: [{ index: 1, id: "b", name: "B" }] });
-    expect(() => stream.push({ toolCalls: [{ index: 0, arguments: "{}" }] })).toThrow(UpstreamError);
+    const first = stream.push({ toolCalls: [{ index: 0, id: "a", name: "A", arguments: '{"a":' }] });
+    expect(first.map((event) => event.data)).toMatchObject([
+      { type: "content_block_start", index: 0, content_block: { id: "a", name: "A" } },
+      { type: "content_block_delta", index: 0, delta: { partial_json: '{"a":' } },
+    ]);
+    expect(stream.push({ toolCalls: [{ index: 1, id: "b", arguments: '{"b":' }] })).toEqual([]);
+    expect(stream.push({ toolCalls: [{ index: 0, arguments: "1}" }, { index: 1, name: "B", arguments: "2}" }] })[0]?.data)
+      .toMatchObject({ type: "content_block_delta", index: 0, delta: { partial_json: "1}" } });
+    stream.push({ content: "Done.", finishReason: "tool_calls" });
+    expect(stream.finish().map((event) => event.data)).toMatchObject([
+      { type: "content_block_stop", index: 0 },
+      { type: "content_block_start", index: 1, content_block: { id: "b", name: "B" } },
+      { type: "content_block_delta", index: 1, delta: { partial_json: '{"b":2}' } },
+      { type: "content_block_stop", index: 1 },
+      { type: "content_block_start", index: 2, content_block: { type: "text" } },
+      { type: "content_block_delta", index: 2, delta: { text: "Done." } },
+      { type: "content_block_stop", index: 2 },
+      { type: "message_delta", delta: { stop_reason: "tool_use" } },
+      { type: "message_stop" },
+    ]);
   });
 
   it("reports a failure as an Anthropic error event", () => {
