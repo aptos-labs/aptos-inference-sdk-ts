@@ -42,6 +42,10 @@ class AttestationUnavailableError(OriginError):
         self.status_code = status_code
 
 
+class AttestationConnectionError(AptosInferenceError):
+    """The attestation request failed before the complete document arrived."""
+
+
 class RedirectRefusedError(AptosInferenceError):
     """The router answered with a redirect. The plugin never follows one."""
 
@@ -78,25 +82,27 @@ def check_failure(error: BaseException | None) -> Exception | None:
 def is_permanent(failure: Exception) -> bool:
     """True when the same request cannot pass the check if it is sent again.
 
-    A pin mismatch or an attestation status of 408, 429 or 5xx can happen while the router
-    restarts, so a later attempt can pass.
+    A transport interruption, a pin mismatch or an attestation status of 408, 429 or 5xx
+    can clear on a later attempt against the same router.
     """
-    if isinstance(failure, PinMismatchError):
+    if isinstance(failure, PinMismatchError | AttestationConnectionError):
         return False
     if isinstance(failure, AttestationUnavailableError):
         status = failure.status_code
-        return not (status >= 500 or status in _TRANSIENT_STATUSES)
+        return not (500 <= status < 600 or status in _TRANSIENT_STATUSES)
     return True
 
 
 def classify_api_error(error: BaseException, **_: Any) -> dict[str, Any] | None:
     """The `classify_api_error` hook of the Hermes provider profile.
 
-    Hermes calls it for each failed request of the provider. It returns None for every other
-    error, and Hermes then classifies the error itself. Without this hook, Hermes treats a
-    failed check as a connection error and retries it for minutes.
+    It classifies attestation and configuration failures. Hermes handles other errors itself.
     """
     failure = check_failure(error)
-    if failure is None or not is_permanent(failure):
+    if failure is None:
         return None
-    return dict(FINAL_FAILURE)
+    if is_permanent(failure):
+        return dict(FINAL_FAILURE)
+    # Hermes retries transient connection failures on the same provider. An explicit
+    # fallback veto also keeps its auxiliary recovery ladder from switching providers.
+    return {**FINAL_FAILURE, "reason": "timeout", "retryable": True}

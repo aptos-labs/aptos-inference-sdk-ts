@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import threading
 from collections.abc import Iterator
@@ -10,6 +11,7 @@ import httpcore
 import httpx
 import pytest
 
+from aptos_inference_hermes._config import DEFAULT_BASE_URL, router_for
 from aptos_inference_hermes._errors import OriginError, PinMismatchError, RedirectRefusedError
 from aptos_inference_hermes._session import SESSION_SECONDS, Attestation, RouterSession
 from aptos_inference_hermes._transport import (
@@ -358,6 +360,38 @@ def test_async_transport_retries_once_after_a_key_change(
 
     assert async_run(run) == 200
     assert len(verifier.calls) == 2
+
+
+def test_async_invalidation_allows_other_event_loop_work(monkeypatch: pytest.MonkeyPatch) -> None:
+    session = RouterSession(router_for(DEFAULT_BASE_URL, {}))
+    attestation = object()
+    monkeypatch.setattr(session, "current", lambda: attestation)
+    attempts = 0
+
+    async def send(transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise PinMismatchError("rotated key")
+        return httpx.Response(200)
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
+
+    async def run() -> None:
+        loop = asyncio.get_running_loop()
+        resumed = threading.Event()
+
+        def invalidate(previous: object) -> None:
+            assert previous is attestation
+            loop.call_soon_threadsafe(resumed.set)
+            assert resumed.wait(timeout=2), "invalidation blocked the event loop"
+
+        monkeypatch.setattr(session, "invalidate", invalidate)
+        async with httpx.AsyncClient(transport=AsyncPinnedTransport(session, "")) as client:
+            assert (await client.get(f"{DEFAULT_BASE_URL}/models")).status_code == 200
+        assert attempts == 2
+
+    anyio.run(run)
 
 
 def test_async_rotation_keeps_the_open_response_readable(

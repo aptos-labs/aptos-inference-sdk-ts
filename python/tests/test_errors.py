@@ -8,6 +8,7 @@ import pytest
 
 from aptos_inference_hermes._errors import (
     FINAL_FAILURE,
+    AttestationConnectionError,
     AttestationUnavailableError,
     ConfigError,
     OriginError,
@@ -33,6 +34,7 @@ PERMANENT = [
     AttestationUnavailableError(404),
 ]
 TRANSIENT = [
+    AttestationConnectionError("router disconnected"),
     PinMismatchError("the TLS key of the connection is not the attested key"),
     AttestationUnavailableError(408),
     AttestationUnavailableError(429),
@@ -66,7 +68,13 @@ def test_a_permanent_failure_ends_the_turn(failure: Exception) -> None:
 @pytest.mark.parametrize("failure", TRANSIENT, ids=repr)
 def test_hermes_retries_a_transient_failure(failure: Exception) -> None:
     assert not is_permanent(failure)
-    assert classify_api_error(connection_error(failure)) is None
+    for error in (failure, connection_error(failure)):
+        assert classify_api_error(error) == {
+            "reason": "timeout",
+            "retryable": True,
+            "should_fallback": False,
+            "should_rotate_credential": False,
+        }
 
 
 def test_the_final_verdict_ends_the_turn_without_fallback_or_key_rotation() -> None:

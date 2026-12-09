@@ -428,6 +428,7 @@ class _AgentWithFallback:
     provider = "aptos"
     _fallback_chain = (object(),)
     _fallback_index = 0
+    _auto_recovery_cycles = 0
     _credential_pool = None
     _interrupt_requested = False
 
@@ -548,7 +549,13 @@ def test_hermes_retries_a_pin_mismatch(plugin: Plugin, monkeypatch: pytest.Monke
     classified, verdict, agent = _settle(plugin, error, monkeypatch)
     assert classified.reason is FailoverReason.timeout
     assert classified.retryable is True
+    assert classified.should_fallback is False
+    assert classified.error_context["hook_declines_fallback"] is True
     assert verdict.action == "fallthrough"
+    assert agent.fallbacks == []
+
+    _, exhausted, agent = _settle(plugin, error, monkeypatch, retry_count=3)
+    assert exhausted.action == "return"
     assert agent.fallbacks == []
 
 
@@ -560,6 +567,46 @@ def test_hermes_retries_an_unavailable_attestation_only_when_it_can_pass(
     classified, verdict, _ = _settle(plugin, error, monkeypatch)
     assert classified.retryable is retried
     assert verdict.action == ("fallthrough" if retried else "return")
+
+
+def test_vision_attestation_retries_only_on_aptos_with_a_different_main_provider(
+    on_fake_router: Plugin,
+    fake_router: FakeRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent import auxiliary_client as aux
+    from agent.auxiliary_task_config import session_auxiliary_scope
+
+    monkeypatch.setenv("APTOS_INFERENCE_API_KEY", "vision-key")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "main-key")
+    monkeypatch.setattr(aux, "_transient_retry_count", lambda: 1)
+    monkeypatch.setattr(aux, "_TRANSIENT_RETRY_BACKOFF_BASE", 0)
+    monkeypatch.setattr(
+        aux,
+        "_try_main_agent_model_fallback",
+        lambda *a, **kw: pytest.fail("Hermes tried the main provider"),
+    )
+    fake_router.attestation_status = 503
+    vision = {
+        "provider": "aptos",
+        "model": "vision-test",
+        "base_url": fake_router.base_url,
+        "fallback_chain": [],
+    }
+    main_runtime = {
+        "provider": "openrouter",
+        "model": "openai/gpt-4o",
+        "base_url": "https://openrouter.ai/api/v1",
+    }
+    with (
+        session_auxiliary_scope({"vision": vision}),
+        pytest.raises(openai.APIConnectionError) as caught,
+    ):
+        aux.call_llm(task="vision", messages=MESSAGES, main_runtime=main_runtime)
+
+    assert isinstance(caught.value.__cause__, on_fake_router.errors.AttestationUnavailableError)
+    assert len(fake_router.attestation_requests()) == 2
+    assert fake_router.api_requests() == []
 
 
 def test_other_errors_keep_the_hermes_classification(plugin: Plugin) -> None:

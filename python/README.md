@@ -63,15 +63,16 @@ The plugin connects directly to the router. It ignores `HTTPS_PROXY` and the oth
 
 ## Errors
 
-When a check fails, Hermes ends the turn at once and shows the error, for example `Provider said: ReleaseNotPinnedError: attested release digest … is not pinned`. It does not send the request again, and it does not send it to a fallback provider.
+When a permanent check fails, Hermes ends the turn at once and shows the error, for example `Provider said: ReleaseNotPinnedError: attested release digest … is not pinned`. It does not send the request again, and it does not send it to a fallback provider.
 
-Two failures can happen while the router restarts: `PinMismatchError`, and `AttestationUnavailableError` with the status 408, 429 or 5xx. Hermes retries these two as connection errors.
+Hermes can retry a pin mismatch, a network interruption while fetching attestation, or an attestation response with HTTP status 408, 429 or 5xx. These retries stay on Aptos, including when an auxiliary task uses Aptos and the main model uses a different provider.
 
 | Error | Cause |
 |---|---|
 | `ConfigError` | The API key is missing, or a variable has a bad value. |
 | `VerificationError` | The attestation document failed a check. Its `category` names the check. |
 | `OriginError` | The attested release, tag or TLS key is not the expected one. |
+| `AttestationConnectionError` | A network failure interrupted the attestation fetch. |
 | `AttestationUnavailableError` | The router answered the attestation request with an error status. Its `status_code` gives the status. It is a subclass of `OriginError`. |
 | `ReleaseNotPinnedError` | The attested release digest is not in `APTOS_INFERENCE_RELEASE_DIGESTS`. |
 | `PinMismatchError` | A connection presented a key other than the attested key. |

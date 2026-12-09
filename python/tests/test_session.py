@@ -8,6 +8,7 @@ import httpx
 import pytest
 
 from aptos_inference_hermes._errors import (
+    AttestationConnectionError,
     AttestationUnavailableError,
     OriginError,
     ReleaseNotPinnedError,
@@ -195,10 +196,23 @@ def test_accepts_a_document_just_under_4_mib(
     assert session.current().pin == fake_router.leaf.spki
 
 
+def test_attestation_network_error_keeps_its_cause(
+    fake_router: FakeRouter,
+    pki: Pki,
+    verifier: FakeVerifier,
+) -> None:
+    session = make_session(fake_router, pki, verifier)
+    fake_router.close()
+    with pytest.raises(AttestationConnectionError) as caught:
+        session.current()
+    assert isinstance(caught.value.__cause__, httpx.ConnectError)
+
+
 def test_rejects_an_untrusted_certificate(fake_router: FakeRouter, verifier: FakeVerifier) -> None:
     session = make_session(fake_router, Pki(), verifier)
-    with pytest.raises(httpx.ConnectError, match=UNTRUSTED):
+    with pytest.raises(OriginError, match=UNTRUSTED) as caught:
         session.current()
+    assert isinstance(caught.value.__cause__, httpx.ConnectError)
     assert fake_router.requests == []
 
 

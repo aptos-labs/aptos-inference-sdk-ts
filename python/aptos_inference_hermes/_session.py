@@ -17,6 +17,7 @@ import httpx
 
 from ._config import Router
 from ._errors import (
+    AttestationConnectionError,
     AttestationUnavailableError,
     OriginError,
     PinMismatchError,
@@ -128,7 +129,21 @@ class RouterSession:
     def _open(self) -> Attestation:
         nonce = self._nonce()
         url = f"{self.router.origin}{ATTESTATION_PATH}?nonce={nonce.hex()}"
-        document, seen = self._fetch(url, self.context_factory)
+        try:
+            document, seen = self._fetch(url, self.context_factory)
+        except httpx.RequestError as error:
+            # httpcore re-raises ConnectError from None at the pool boundary. Its first
+            # argument retains the TLS exception that the network backend wrapped.
+            cause = error.__cause__
+            if isinstance(cause, ssl.SSLCertVerificationError) or (
+                cause and any(isinstance(arg, ssl.SSLCertVerificationError) for arg in cause.args)
+            ):
+                raise OriginError(f"attestation TLS verification failed: {error}") from error
+            if isinstance(
+                error, httpx.NetworkError | httpx.TimeoutException | httpx.RemoteProtocolError
+            ):
+                raise AttestationConnectionError(f"attestation request failed: {error}") from error
+            raise OriginError(f"attestation request failed: {error}") from error
         verify = self._verify if self._verify is not None else _default_verify()
         evidence = verify(document, nonce, self.router.repo, int(self._clock()))
         tag = self.router.tag

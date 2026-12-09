@@ -133,9 +133,10 @@ def test_the_async_client_names_a_failed_check(
     assert fake_router.api_requests() == []
 
 
-def test_a_network_failure_keeps_the_openai_error(
+def test_an_inference_network_failure_keeps_the_openai_error(
     fake_router: FakeRouter, session: RouterSession
 ) -> None:
+    session.current()
     fake_router.close()
     with pytest.raises((openai.APIConnectionError, httpx.ConnectError)) as caught:
         make(session).chat.completions.create(model="glm-5.3", messages=MESSAGES)

@@ -101,7 +101,7 @@ class AsyncPinnedTransport(httpx.AsyncHTTPTransport):
         try:
             response = await super().handle_async_request(request)
         except PinMismatchError:
-            self.session.invalidate(attestation)
+            await anyio.to_thread.run_sync(self.session.invalidate, attestation)
             if not _replayable(request):
                 raise
             await self._current()
