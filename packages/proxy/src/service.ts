@@ -1,6 +1,6 @@
 /** Runs `serve` as a login service: a launchd agent on macOS, a systemd user unit on Linux. */
 
-import { execFileSync } from "node:child_process";
+import { execFileSync, type ExecFileSyncOptionsWithStringEncoding } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
@@ -137,12 +137,15 @@ class ManagerCommandError extends ServiceError {
 }
 
 export const runCommand: Runner = (program, args, timeoutMs) => {
+  // A terminal interrupt goes to the installer. Let each manager operation finish so rollback knows its outcome.
+  const options: ExecFileSyncOptionsWithStringEncoding & { detached: true } = {
+    detached: true,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    ...(timeoutMs === undefined ? {} : { timeout: timeoutMs, killSignal: "SIGKILL" }),
+  };
   try {
-    return execFileSync(program, args, {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-      ...(timeoutMs === undefined ? {} : { timeout: timeoutMs, killSignal: "SIGKILL" }),
-    });
+    return execFileSync(program, args, options);
   } catch (error) {
     const failed = error as NodeJS.ErrnoException & { stderr?: string; stdout?: string; status?: number };
     if (failed.code === "ENOENT") throw new ServiceError(`${program} is not installed, or it is not on PATH`);
@@ -176,7 +179,7 @@ export function registration(kind: Manager, run: Runner = runCommand, timeoutMs?
   }
   let shown: string;
   try {
-    shown = run("systemctl", ["--user", "show", UNIT, "--property=LoadState,ActiveState,UnitFileState"]);
+    shown = run("systemctl", ["--user", "show", UNIT, "--property=LoadState,ActiveState,UnitFileState,FragmentPath"]);
   } catch (error) {
     if (!(error instanceof ManagerCommandError && error.status === 4 && /^LoadState=not-found$/m.test(error.stdout))) throw error;
     shown = error.stdout;
@@ -187,6 +190,12 @@ export function registration(kind: Manager, run: Runner = runCommand, timeoutMs?
   if (load === "not-found" && (active === undefined || active === "inactive")) return { started: false, enabled: false };
   const unitFile = field("UnitFileState");
   if (!load || !active || unitFile === undefined) throw new ServiceError(`systemctl could not read the state of ${UNIT}`);
+  const registered = field("FragmentPath");
+  const expected = servicePaths(kind).definition;
+  if (!registered) throw new ServiceError(`systemctl did not report the installed unit path for ${UNIT}`);
+  if (registered !== expected) {
+    throw new ServiceError(`${UNIT} is registered at ${registered}, but the current configuration expects ${expected}. Run the command with the XDG_CONFIG_HOME used at installation.`);
+  }
   return { started: active !== "inactive" && active !== "failed", enabled: unitFile === "enabled" || unitFile === "enabled-runtime" };
 }
 

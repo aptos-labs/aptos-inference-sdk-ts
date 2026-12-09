@@ -277,6 +277,7 @@ it.each(["--api-key-file", "--token-file"])("refuses %s without the other file",
 function serviceManager(name: string, reply = "", onCall = ""): void {
   const calls = JSON.stringify(join(root, "calls"));
   const loaded = JSON.stringify(join(root, "loaded"));
+  const unit = JSON.stringify(join(process.env.XDG_CONFIG_HOME ?? join(root, "home", ".config"), "systemd", "user", "aptos-inference-proxy.service"));
   tool(name, `
     const fs = require("node:fs");
     const args = process.argv.slice(2);
@@ -288,8 +289,8 @@ function serviceManager(name: string, reply = "", onCall = ""): void {
     }
     if (args.includes("bootstrap") || args.includes("start")) fs.writeFileSync(${loaded}, "");
     if (args.includes("bootout") || args.includes("stop")) fs.rmSync(${loaded}, {force: true});
-    if (args.includes("--property=LoadState,ActiveState,UnitFileState")) {
-      console.log(fs.existsSync(${loaded}) ? "LoadState=loaded\\nActiveState=active\\nUnitFileState=disabled" : "LoadState=not-found");
+    if (args.includes("--property=LoadState,ActiveState,UnitFileState,FragmentPath")) {
+      console.log(fs.existsSync(${loaded}) ? "LoadState=loaded\\nActiveState=active\\nUnitFileState=disabled\\nFragmentPath=" + ${unit} : "LoadState=not-found");
       if (!fs.existsSync(${loaded})) process.exitCode = 4;
     } else process.stdout.write(${JSON.stringify(reply)});
   `);
@@ -371,7 +372,7 @@ it("installs, reports and removes a launchd service", async () => {
   expect(printed.at(-1)).toBe("the service is not installed: run aptos-inference-proxy service install");
 });
 
-it("installs a systemd user service and warns that it stops at logout", async () => {
+it("installs a systemd user service and verifies the registered directory before uninstall", async () => {
   Object.defineProperty(process, "platform", { value: "linux" });
   vi.stubEnv("XDG_CONFIG_HOME", join(root, "config"));
   serviceManager("systemctl");
@@ -386,7 +387,7 @@ it("installs a systemd user service and warns that it stops at logout", async ()
   expect(code).toBe(0);
   expect(readFileSync(unit, "utf8")).toContain(`"--release-digest" "a\\"b%%c$$d"`);
   expect(managerCalls()).toEqual([
-    "systemctl --user show aptos-inference-proxy.service --property=LoadState,ActiveState,UnitFileState",
+    "systemctl --user show aptos-inference-proxy.service --property=LoadState,ActiveState,UnitFileState,FragmentPath",
     "systemctl --user daemon-reload",
     "systemctl --user start aptos-inference-proxy.service",
     "systemctl --user enable aptos-inference-proxy.service",
@@ -394,6 +395,21 @@ it("installs a systemd user service and warns that it stops at logout", async ()
   ]);
   expect(printed).toContain("log: journalctl --user -u aptos-inference-proxy.service");
   expect(printed.at(-1)).toContain("sudo loginctl enable-linger $USER");
+
+  vi.stubEnv("XDG_CONFIG_HOME", join(root, "other-config"));
+  const priorCalls = managerCalls().length;
+  expect(await cli(["service", "uninstall"])).toBe(1);
+  expect(printed.at(-1)).toContain(`registered at ${unit}`);
+  expect(managerCalls().slice(priorCalls)).toEqual(["systemctl --user show aptos-inference-proxy.service --property=LoadState,ActiveState,UnitFileState,FragmentPath"]);
+  expect(existsSync(join(root, "loaded"))).toBe(true);
+  expect(readFileSync(join(directory, "api-key"), "utf8")).toBe("router-key\n");
+  expect(existsSync(unit)).toBe(true);
+
+  vi.stubEnv("XDG_CONFIG_HOME", join(root, "config"));
+  expect(await cli(["service", "uninstall"])).toBe(0);
+  expect(existsSync(join(root, "loaded"))).toBe(false);
+  expect(existsSync(directory)).toBe(false);
+  expect(existsSync(unit)).toBe(false);
 });
 
 it("refuses an occupied port without starting a previously unloaded service", async () => {
@@ -530,6 +546,55 @@ it.each([
   expect(managerCalls().filter((call) => call === start)).toHaveLength(started ? 2 : 1);
   expect(existsSync(join(root, "loaded"))).toBe(started);
   expect(managerCalls().some((call) => /systemctl --user (enable|disable) /.test(call))).toBe(false);
+});
+
+it.each(["SIGINT", "SIGTERM"] as const)("rolls back an update interrupted by %s during readiness", async (name) => {
+  Object.defineProperty(process, "platform", { value: "linux" });
+  const config = join(root, "config");
+  vi.stubEnv("XDG_CONFIG_HOME", config);
+  const directory = join(config, "aptos-inference-proxy");
+  const units = join(config, "systemd", "user");
+  const unit = join(units, "aptos-inference-proxy.service");
+  mkdirSync(directory, { recursive: true });
+  mkdirSync(units, { recursive: true });
+  const oldPort = await freePort();
+  let port = await freePort();
+  while (port === oldPort) port = await freePort();
+  const settings = JSON.stringify({ port: oldPort, signedProbe: true });
+  writeFileSync(unit, "previous unit");
+  writeFileSync(join(directory, "api-key"), "previous-key");
+  writeFileSync(join(directory, "token"), "previous-token");
+  writeFileSync(join(directory, "service.json"), settings);
+  writeFileSync(join(root, "loaded"), "");
+  serviceManager("systemctl");
+  const start = "systemctl --user start aptos-inference-proxy.service";
+  const before = process.listeners(name);
+  let restoredReplies = 0;
+  const code = await cli(["service", "install", "--port", String(port)], async () => {
+    await vi.waitFor(() => expect(managerCalls()).toContain(start), 4000);
+    // Interrupt the real readiness probe while a replacement listener holds its reply open.
+    const waiting = createServer().listen(port, "127.0.0.1");
+    router.servers.push(waiting);
+    await once(waiting, "request");
+    expect(readFileSync(join(directory, "api-key"), "utf8")).toBe("router-key\n");
+    signal(name, before);
+    await vi.waitFor(() => expect(managerCalls().filter((call) => call === start)).toHaveLength(2), 4000);
+    // A repeated interrupt during rollback must leave the old service's readiness check running.
+    signal(name, before);
+    const restored = fakeService(oldPort, join(directory, "token"));
+    restored.on("request", (_req, res) => res.once("finish", () => { restoredReplies++; }));
+  });
+  expect(code).toBe(1);
+  expect(printed.at(-1)).toContain(`interrupted by ${name}`);
+  expect(printed.at(-1)).toContain("previous service was restored");
+  expect(restoredReplies).toBe(1);
+  expect(existsSync(join(root, "loaded"))).toBe(true);
+  expect(readFileSync(unit, "utf8")).toBe("previous unit");
+  expect(readFileSync(join(directory, "api-key"), "utf8")).toBe("previous-key");
+  expect(readFileSync(join(directory, "token"), "utf8")).toBe("previous-token");
+  expect(readFileSync(join(directory, "service.json"), "utf8")).toBe(settings);
+  expect(readdirSync(directory).sort()).toEqual(["api-key", "service.json", "token"]);
+  expect(process.listeners(name)).toEqual(before);
 });
 
 it("rejects invalid unit arguments before stopping an existing service", async () => {

@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmdirSync, rmSync, wr
 import { createServer, type AddressInfo } from "node:net";
 import { constants, tmpdir } from "node:os";
 import { dirname, join, sep } from "node:path";
+import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
@@ -371,20 +372,22 @@ function storedToken(paths: ServicePaths): string {
 }
 
 /** Asks the service for the model list. A reply checks the port, the token, the stored key and the router. */
-async function askService(port: number, token: string, timeoutMs: number): Promise<string[]> {
-  return modelIds(await probeModels(port, token, timeoutMs));
+async function askService(port: number, token: string, timeoutMs: number, signal?: AbortSignal): Promise<string[]> {
+  return modelIds(await probeModels(port, token, timeoutMs, signal));
 }
 
 /** Waits for the service to answer. It verifies the router when it starts, which takes a few seconds. */
-async function waitForService(port: number, token: string, timeoutMs: number): Promise<string[]> {
+async function waitForService(port: number, token: string, timeoutMs: number, signal?: AbortSignal): Promise<string[]> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
+    signal?.throwIfAborted();
     try {
-      return await askService(port, token, 10_000);
+      return await askService(port, token, 10_000, signal);
     } catch (error) {
+      signal?.throwIfAborted();
       if (Date.now() > deadline) throw error;
     }
-    await new Promise((resolve) => setTimeout(resolve, 500));
+    await delay(500, undefined, { signal });
   }
 }
 
@@ -426,6 +429,10 @@ async function serviceInstall(values: Values): Promise<number> {
   const files = new StagedServiceFiles();
   let installed = false;
   let keepBackups = false;
+  const interruption = new AbortController();
+  const interrupt = (signal: NodeJS.Signals): void => interruption.abort(new ServiceError(`service install interrupted by ${signal}`));
+  process.on("SIGINT", interrupt);
+  process.on("SIGTERM", interrupt);
   try {
     mkdirSync(dirname(paths.definition), { recursive: true });
     files.add(paths.apiKey, `${apiKey}\n`);
@@ -440,11 +447,16 @@ async function serviceInstall(values: Values): Promise<number> {
         previousStopped = true;
       }
       if (!(await portIsFree(port))) throw busy();
+      interruption.signal.throwIfAborted();
       files.apply();
       startAttempted = true;
       load(kind, paths);
-      models = await waitForService(port, token, 60_000);
+      models = await waitForService(port, token, 60_000, interruption.signal);
+      interruption.signal.throwIfAborted();
       if (!prior.enabled) enable(kind, true);
+      // Let signals queued during synchronous manager commands reach the transaction before committing.
+      await nextTurn();
+      interruption.signal.throwIfAborted();
       installed = true;
     } catch (error) {
       const removalPending = error instanceof LaunchdRemovalPending;
@@ -479,10 +491,13 @@ async function serviceInstall(values: Values): Promise<number> {
         keepBackups = true;
         throw new ServiceError(`install failed (${String(error)}); restoring the previous service also failed (${String(rollbackError)}). Staged files remain beside the service files. ${logHint(kind, paths)}`);
       }
-      const restored = removalPending ? " The previous service was restored." : "";
-      throw new ServiceError(`${error instanceof Error ? error.message : String(error)}.${restored} ${logHint(kind, paths)}`);
+      const cause = interruption.signal.aborted ? interruption.signal.reason : error;
+      const restored = prior.started && (removalPending || interruption.signal.aborted) ? " The previous service was restored." : "";
+      throw new ServiceError(`${cause instanceof Error ? cause.message : String(cause)}.${restored} ${logHint(kind, paths)}`);
     }
   } finally {
+    process.off("SIGINT", interrupt);
+    process.off("SIGTERM", interrupt);
     if (!keepBackups) {
       files.close();
       if (!installed && !existingDirectory) rmdirSync(paths.directory);

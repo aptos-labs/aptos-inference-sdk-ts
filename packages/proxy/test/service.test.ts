@@ -71,7 +71,7 @@ it("propagates service manager and stop errors while ignoring confirmed absent s
   const calls: string[] = [];
   const systemd: Runner = (_program, args) => {
     calls.push(args[1]!);
-    if (args[1] === "show") return "LoadState=loaded\nActiveState=active\nUnitFileState=enabled";
+    if (args[1] === "show") return `LoadState=loaded\nActiveState=active\nUnitFileState=enabled\nFragmentPath=${servicePaths("systemd").definition}`;
     throw new ServiceError("failed to stop");
   };
   expect(() => unload("systemd", systemd)).toThrow("failed to stop");
