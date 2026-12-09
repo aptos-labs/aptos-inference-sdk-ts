@@ -366,7 +366,7 @@ it("installs, reports and removes a launchd service", async () => {
   expect(await cli(["service", "uninstall"])).toBe(0);
   expect(existsSync(plist)).toBe(false);
   expect(existsSync(directory)).toBe(false);
-  expect(managerCalls().at(-1)).toBe(`launchctl bootout ${job}`);
+  expect(managerCalls().slice(-2)).toEqual([`launchctl bootout ${job}`, `launchctl print ${job}`]);
   expect(await cli(["service", "status"])).toBe(1);
   expect(printed.at(-1)).toBe("the service is not installed: run aptos-inference-proxy service install");
 });

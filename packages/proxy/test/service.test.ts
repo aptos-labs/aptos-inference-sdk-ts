@@ -4,7 +4,7 @@ import { join } from "node:path";
 
 import { afterEach, beforeEach, expect, it } from "vitest";
 
-import { launchdPlist, managerState, ServiceError, servicePaths, systemdUnit, unload, writePrivate, type Runner } from "../src/service.js";
+import { LAUNCHD_REMOVAL_TIMEOUT_MS, launchdPlist, managerState, ServiceError, servicePaths, stop, systemdUnit, unload, writePrivate, type Runner } from "../src/service.js";
 
 let root: string;
 
@@ -76,4 +76,21 @@ it("propagates service manager and stop errors while ignoring confirmed absent s
   };
   expect(() => unload("systemd", systemd)).toThrow("failed to stop");
   expect(calls).toEqual(["show", "stop"]);
+});
+
+it("returns from a launchd stop only after launchd removes the job", () => {
+  const calls: string[] = [];
+  let remaining = 3;
+  const launchd: Runner = (_program, args) => {
+    calls.push(args[0]!);
+    if (args[0] === "print" && remaining-- <= 0) throw new ServiceError('Could not find service "com.aptoslabs.inference-proxy" in domain for user');
+    return "";
+  };
+  const pauses: number[] = [];
+  stop("launchd", launchd, (ms) => pauses.push(ms));
+  expect(calls).toEqual(["bootout", "print", "print", "print", "print"]);
+  expect(pauses).toEqual([50, 50, 50]);
+
+  const stuck: Runner = () => "";
+  expect(() => stop("launchd", stuck, () => undefined)).toThrow(`within ${LAUNCHD_REMOVAL_TIMEOUT_MS / 1000} s`);
 });

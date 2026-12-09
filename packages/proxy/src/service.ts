@@ -196,9 +196,27 @@ export function load(kind: Manager, paths: ServicePaths, run: Runner = runComman
   run("systemctl", ["--user", "start", UNIT]);
 }
 
-export function stop(kind: Manager, run: Runner = runCommand): void {
-  if (kind === "launchd") run("launchctl", ["bootout", `${launchdTarget()}/${LABEL}`]);
-  else run("systemctl", ["--user", "stop", UNIT]);
+/** How long `stop` waits for launchd to remove the job. */
+export const LAUNCHD_REMOVAL_TIMEOUT_MS = 10_000;
+
+/** Stops the service and returns when the manager no longer runs it. */
+export function stop(kind: Manager, run: Runner = runCommand, pause: (ms: number) => void = sleep): void {
+  if (kind === "systemd") {
+    run("systemctl", ["--user", "stop", UNIT]);
+    return;
+  }
+  run("launchctl", ["bootout", `${launchdTarget()}/${LABEL}`]);
+  // launchd removes the job after bootout returns. A bootstrap before that fails with "5: Input/output error".
+  for (let waited = 0; registration(kind, run).started; waited += 50) {
+    if (waited >= LAUNCHD_REMOVAL_TIMEOUT_MS) {
+      throw new ServiceError(`launchd did not remove ${LABEL} within ${LAUNCHD_REMOVAL_TIMEOUT_MS / 1000} s after bootout`);
+    }
+    pause(50);
+  }
+}
+
+function sleep(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
 export function enable(kind: Manager, enabled: boolean, run: Runner = runCommand): void {
