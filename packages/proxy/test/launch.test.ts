@@ -152,6 +152,33 @@ describe("planLaunch", () => {
     expect(session(["--no-session-persistence", "-p", "hello"])).toEqual({ added: false, resume: undefined });
   });
 
+  it("rejects Codex arguments that replace the launch provider or hand off the session", () => {
+    for (const args of [
+      ["-c", "model_provider=other"], ["exec", "--config", '  model_provider = "other"'], ["--config=model_provider=other"],
+      ["-cmodel_providers.aptos.base_url=https://other.example"], ["-c=model_providers.aptos={name='other'}"],
+      ["--config", "model_providers={}"], ["resume", "--remote=ws://other.example"], ["--remote", "unix://"],
+      ["--remote-auth-token-env", "OTHER_TOKEN"], ["exec", "--oss"], ["--local-provider=ollama"],
+      ["--profile", "personal", "cloud", "exec"], ["cloud-tasks"], ["--strict-config", "app"], ["queue", "--thread", "work"], ["agents"],
+      ["debug", "app-server", "send-message-v2", "hello"],
+      ["debug", "--config", "model_reasoning_effort=low", "app-server", "--enable", "shell_tool", "send-message-v2", "hello"],
+    ]) {
+      expect(() => planLaunch("codex", { ...base, args }), JSON.stringify(args)).toThrow(LaunchError);
+    }
+  });
+
+  it("preserves unrelated Codex config, option values, and literal prompts", () => {
+    for (const args of [
+      ["--config", "model_reasoning_effort=low", "-c", 'model_provider="aptos"', "exec", "cloud"],
+      ["-cmodel_providers.other.name=other", "review", "queue"], ["-m", "cloud", "exec", "app"],
+      ["-i", "file.png", "cloud", "--strict-config"], ["resume", "cloud-tasks"],
+      ["exec", "--", "--remote"], ["--", "-cmodel_provider=example"], ["--", "cloud"], ["exec", "agents"],
+      ["debug", "prompt-input", "--", "app-server"], ["debug", "app-server", "help", "send-message-v2"],
+      ["debug", "--enable", "app-server", "models", "--bundled"], ["exec", "--", "debug app-server send-message-v2"],
+    ]) {
+      expect(planLaunch("codex", { ...base, args }).args.slice(-args.length)).toEqual(args);
+    }
+  });
+
   it("gives Codex a provider for the proxy", () => {
     const plan = planLaunch("codex", { ...base, args: ["exec", "hello"] });
     expect(plan.command).toBe("codex");

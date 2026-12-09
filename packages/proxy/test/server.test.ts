@@ -381,6 +381,14 @@ describe("POST /v1/messages", () => {
 describe("POST /v1/responses", () => {
   const body = { model: "glm-5.3", input: "Hello", tools: [{ type: "web_search" }, { type: "function", name: "run", parameters: { type: "object" } }] };
 
+  it("refuses a forced hosted tool before sending the request to the router", async () => {
+    const { call, calls } = await start(() => json({}));
+    const reply = await call("POST", "/v1/responses", { ...body, tool_choice: { type: "web_search" } });
+    expect(reply.status).toBe(400);
+    expect(JSON.parse(reply.text).error.type).toBe("invalid_request_error");
+    expect(calls).toEqual([]);
+  });
+
   it("translates a request and its reply", async () => {
     const lines: string[] = [];
     const warnings: string[] = [];
@@ -522,5 +530,34 @@ describe("the OpenAI SDK", () => {
       before = accumulateResponse(event, before);
     }
     expect(before?.output).toMatchObject(output);
+  });
+
+  it.each(["tool_calls", "length"])("reads parallel namespaced tools when the router finishes with %s", async (reason) => {
+    const complete = reason === "tool_calls";
+    const namespacedTools: Tool[] = [{
+      type: "namespace", name: "editor", description: "Editing tools", tools: [
+        { type: "function", name: "read", strict: true, parameters: { type: "object" } },
+        { type: "custom", name: "edit" },
+      ],
+    }];
+    const deltas = [
+      fragment(0, '{"file":', { id: "call_a", name: "editor__read" }),
+      fragment(1, '{"input":"change', { id: "call_b", name: "editor__edit" }),
+    ];
+    if (complete) deltas.push(fragment(0, '"a"}'), fragment(1, ' text"}'));
+    const { port } = await start(() => stream(deltas, { last: { finish_reason: reason } }));
+    const client = new OpenAI({ apiKey: "router-key", baseURL: `http://127.0.0.1:${port}/v1`, maxRetries: 0 });
+    const result = client.responses.stream({ model: "m", input: "Hello", tools: namespacedTools });
+    const finishedCalls = [];
+    for await (const event of result) {
+      if (event.type === "response.output_item.done") finishedCalls.push(event.item);
+    }
+    expect(finishedCalls).toHaveLength(complete ? 2 : 0);
+    const final = await result.finalResponse();
+    expect(final.status).toBe(complete ? "completed" : "incomplete");
+    expect(final.output).toMatchObject([
+      { type: "function_call", namespace: "editor", name: "read", call_id: "call_a", parsed_arguments: complete ? { file: "a" } : null },
+      { type: "custom_tool_call", namespace: "editor", name: "edit", call_id: "call_b", input: complete ? "change text" : '{"input":"change' },
+    ]);
   });
 });

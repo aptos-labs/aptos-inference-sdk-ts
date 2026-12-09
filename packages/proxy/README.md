@@ -63,6 +63,10 @@ If one of your settings files sets `apiKeyHelper`, Claude Code warns at start th
 
 `launch codex` passes a model provider with `-c` overrides, which take precedence over `config.toml`. The provider uses the Responses API at the proxy and reads the session token from `APTOS_INFERENCE_PROXY_TOKEN`. `launch` also adds `127.0.0.1` and `localhost` to `NO_PROXY` and `no_proxy`, so that an HTTP proxy of yours does not get the requests to the proxy.
 
+`launch` refuses Codex arguments that select a different provider, redefine the Aptos provider, or connect to a remote server. It also refuses commands that hand work to Codex Cloud, Desktop, or existing sessions through `queue` and `agents`. The `debug app-server send-message-v2` diagnostic starts a separate session without the launch provider, so `launch` refuses it as well.
+
+On managed installations, check that your administrator permits the Aptos provider before entering confidential prompts. Codex gives an organization-required provider precedence over command-line settings.
+
 ### Resume a session
 
 Resume a session through `launch` too. When the tool exits, `launch` prints the command:
