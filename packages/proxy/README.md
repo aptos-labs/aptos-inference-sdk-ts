@@ -234,7 +234,11 @@ The settings do not limit the shell tools of the agents. A command that an agent
    chmod 600 ~/.hermes/.env
    ```
 
-2. Merge these keys into `~/.hermes/config.yaml`. Do not replace the file: Hermes reads the version of the file from its `_config_version` key.
+2. Edit the active profile's `config.yaml` (normally `~/.hermes/config.yaml`). Keep `_config_version` and your unrelated settings. **Replace the existing `providers.aptos`, `model`, `auxiliary` and `delegation` mappings** with the ones below. Apply the other settings shown to their existing sections.
+
+   This clears old providers, endpoints, credentials and fallback chains for every auxiliary task and for subagents. For example, an old `auxiliary.title_generation.base_url` can receive conversation text even after you change the main provider. You can carry over preferences such as timeouts and title language. If your profile has model overrides for particular channels, sessions or scheduled jobs, clear them or point them to Aptos before using those routes.
+
+   On older profiles, also remove the top-level `fallback_model`, any entry named `aptos` in the legacy `custom_providers` list, and any `compression.summary_provider`, `compression.summary_model` or `compression.summary_base_url`. Hermes can still read or migrate those routes.
 
    ```yaml
    providers:
@@ -256,6 +260,8 @@ The settings do not limit the shell tools of the agents. A command that an agent
    delegation:
      fallback_providers: []
    auxiliary:
+     title_generation: {provider: main}
+     compression: {provider: main}
      vision: {provider: aptos, model: <vision-model>}
    web: {keyless_fallback: false, keyless_rescue: false}
    stt: {enabled: false}
@@ -267,7 +273,7 @@ The settings do not limit the shell tools of the agents. A command that an agent
    security: {allow_lazy_installs: false}
    ```
 
-3. Send a test message:
+3. Replace `<vision-model>` in both places with a router model that accepts images. Restart any running Hermes gateway, start a fresh session, and send a test message:
 
    ```sh
    hermes -z "Reply with OK"
@@ -277,6 +283,7 @@ The settings do not limit the shell tools of the agents. A command that an agent
 | --- | --- |
 | `discover_models: false` | Hermes uses the model list in this file. |
 | `fallback_providers: []`, `delegation.fallback_providers: []` | A failed request does not go to another provider, also not for a subagent. |
+| `auxiliary.title_generation`, `auxiliary.compression` | Session titles and conversation summaries use the main Aptos model. Other text tasks use the Hermes 1.0.0 default of following the main model. |
 | `auxiliary.vision` | Images go to a router model that accepts images. Without this key, Hermes can select a vision model of another provider. |
 | `image_input_mode: text` | The vision model describes each image, and the main model gets the description. When the main model accepts images, use `native` to send images to it directly. |
 | `disabled_toolsets` | Turns off web search, the browser, media generation, speech, X search and computer use. These tools send data to other services. |

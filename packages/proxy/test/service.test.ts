@@ -4,7 +4,7 @@ import { join } from "node:path";
 
 import { afterEach, beforeEach, expect, it } from "vitest";
 
-import { LAUNCHD_REMOVAL_TIMEOUT_MS, launchdPlist, managerState, ServiceError, servicePaths, stop, systemdUnit, unload, writePrivate, type Runner } from "../src/service.js";
+import { LAUNCHD_REMOVAL_TIMEOUT_MS, launchdPlist, LaunchdRemovalPending, managerState, ServiceError, servicePaths, stop, systemdUnit, unload, waitForLaunchdRemoval, writePrivate, type Runner } from "../src/service.js";
 
 let root: string;
 
@@ -78,19 +78,33 @@ it("propagates service manager and stop errors while ignoring confirmed absent s
   expect(calls).toEqual(["show", "stop"]);
 });
 
-it("returns from a launchd stop only after launchd removes the job", () => {
+it("waits through transient launchd print errors and the default termination grace period", () => {
+  let time = 0;
   const calls: string[] = [];
-  let remaining = 3;
-  const launchd: Runner = (_program, args) => {
+  const launchd: Runner = (_program, args, timeout) => {
     calls.push(args[0]!);
-    if (args[0] === "print" && remaining-- <= 0) throw new ServiceError('Could not find service "com.aptoslabs.inference-proxy" in domain for user');
+    if (args[0] === "print") {
+      expect(timeout).toBe(LAUNCHD_REMOVAL_TIMEOUT_MS - time);
+      if (time === 0) throw new ServiceError("launchctl print temporarily unavailable");
+      if (time >= 21_000) throw new ServiceError('Could not find service "com.aptoslabs.inference-proxy" in domain for user');
+    }
     return "";
   };
-  const pauses: number[] = [];
-  stop("launchd", launchd, (ms) => pauses.push(ms));
-  expect(calls).toEqual(["bootout", "print", "print", "print", "print"]);
-  expect(pauses).toEqual([50, 50, 50]);
+  stop("launchd", launchd, (run) => waitForLaunchdRemoval(run, (ms) => { time += ms; }, () => time));
+  expect(time).toBe(21_000);
+  expect(calls.filter((call) => call === "bootout")).toHaveLength(1);
+});
 
-  const stuck: Runner = () => "";
-  expect(() => stop("launchd", stuck, () => undefined)).toThrow(`within ${LAUNCHD_REMOVAL_TIMEOUT_MS / 1000} s`);
+it("distinguishes a rejected bootout from an accepted removal that cannot be confirmed", () => {
+  const rejected = new ServiceError("bootout denied");
+  expect(() => stop("launchd", () => { throw rejected; })).toThrow(rejected);
+  let time = 0;
+  const unavailable: Runner = (_program, args) => {
+    if (args[0] === "print") throw new ServiceError("could not contact launchd");
+    return "";
+  };
+  const waiting = () => stop("launchd", unavailable, (run) => waitForLaunchdRemoval(run, (ms) => { time += ms; }, () => time));
+  expect(waiting).toThrow(LaunchdRemovalPending);
+  expect(time).toBe(LAUNCHD_REMOVAL_TIMEOUT_MS);
+  expect(waiting).toThrow(/accepted bootout.*could not contact launchd/);
 });
