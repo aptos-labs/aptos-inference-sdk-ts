@@ -28,7 +28,7 @@ const manifest: unknown = JSON.parse(readFileSync(new URL("../openclaw.plugin.js
 
 /**
  * Builds the provider. `prepareRuntimeAuthV2` runs before OpenClaw sends a model request: it starts the
- * relay and gives OpenClaw a local token and the relay URL. OpenClaw never gets a route to the router.
+ * relay with the router key supplied by OpenClaw, then returns the local token and URL for its model HTTP client.
  */
 export function createProvider(api: OpenClawPluginApi, start?: StartRelay): ProviderDefinition {
   const relays = new RelayPool(clientOptions(api.pluginConfig ?? {}), (line) => api.logger.warn(`aptos-inference: ${line}`), start);

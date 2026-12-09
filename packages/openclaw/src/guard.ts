@@ -16,10 +16,10 @@ const LOOPBACK_BYPASS = new Set(["127.0.0.1", "127.0.0.0/8", "127.*"]);
  */
 export function assertDirectLoopback(env: NodeJS.ProcessEnv, config: unknown, provider: string): void {
   // OpenClaw sends a loopback request through an HTTP proxy from the environment unless NO_PROXY matches it.
-  const proxy = proxyVariable(env, "http_proxy") ?? proxyVariable(env, "all_proxy");
-  if (proxy !== undefined && !bypassesLoopback(env)) {
+  const proxyName = proxyVariableName(env, "http_proxy") ?? proxyVariableName(env, "all_proxy");
+  if (proxyName !== undefined && !bypassesLoopback(env)) {
     throw new ProxySetupError(
-      `an HTTP proxy is set (${proxy}). Add 127.0.0.1 to NO_PROXY, or OpenClaw sends each prompt to the proxy in clear text`,
+      `${proxyName} is set. Add 127.0.0.1 to NO_PROXY, or OpenClaw sends each prompt to the proxy in clear text`,
     );
   }
   const managed = record(record(config).proxy);
@@ -35,13 +35,14 @@ export function assertDirectLoopback(env: NodeJS.ProcessEnv, config: unknown, pr
 }
 
 /** Reads a proxy variable as OpenClaw does: a lower-case variable, even an empty one, hides the upper-case one. */
-function proxyVariable(env: NodeJS.ProcessEnv, name: "http_proxy" | "all_proxy"): string | undefined {
-  const lower = env[name];
-  return typeof lower === "string" ? string(lower) : string(env[name.toUpperCase()]);
+function proxyVariableName(env: NodeJS.ProcessEnv, name: "http_proxy" | "all_proxy"): string | undefined {
+  const variable = typeof env[name] === "string" ? name : name.toUpperCase();
+  return string(env[variable]) === undefined ? undefined : variable;
 }
 
 function bypassesLoopback(env: NodeJS.ProcessEnv): boolean {
-  const raw = (typeof env.no_proxy === "string" ? env.no_proxy : (env.NO_PROXY ?? "")).trim();
+  const raw = env.no_proxy ?? env.NO_PROXY ?? "";
+  // OpenClaw recognizes the wildcard only when it is the entire, untrimmed value.
   if (raw === "*") return true;
   return raw.split(/[,\s]/).some((entry) => LOOPBACK_BYPASS.has(entry.trim().toLowerCase()));
 }

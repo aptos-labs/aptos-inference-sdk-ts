@@ -82,6 +82,6 @@ export class RelayPool {
   async close(): Promise<void> {
     const relays = [...this.#relays.values()];
     this.#relays.clear();
-    for (const relay of relays) (await relay.catch(() => undefined))?.close();
+    await Promise.all(relays.map((relay) => relay.then((started) => started.close(), () => undefined)));
   }
 }

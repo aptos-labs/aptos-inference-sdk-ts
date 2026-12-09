@@ -5,7 +5,7 @@
 1. Verifies the router's attestation before the first model request. The check is the one `@aptos-labs/inference-sdk` runs.
 2. Starts a relay in the OpenClaw process, on `127.0.0.1`. OpenClaw sends each model request to the relay. The relay sends it to the attested router on a TLS connection that is pinned to the attested key.
 
-OpenClaw does not get the router API key or the router URL. It gets a random token that only the relay accepts. No separate proxy process runs.
+OpenClaw reads the router API key from its environment or auth store and passes it to the plugin. Its model HTTP client receives the loopback URL and a random token that only the relay accepts. The relay uses the router URL and API key for the upstream request.
 
 The plugin needs OpenClaw 2026.12.4 or later.
 

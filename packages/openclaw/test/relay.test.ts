@@ -150,6 +150,22 @@ describe("startRelay", () => {
 });
 
 describe("RelayPool", () => {
+  it("closes ready relays immediately and closes a pending relay when it starts", async () => {
+    const pending = Promise.withResolvers<Relay>();
+    const ready = { baseUrl: "http://127.0.0.1:40001/v1", token: "ready", close: vi.fn() };
+    const late = { baseUrl: "http://127.0.0.1:40002/v1", token: "late", close: vi.fn() };
+    const pool = new RelayPool({}, () => undefined, (key) => key === "first" ? pending.promise : Promise.resolve(ready));
+    void pool.acquire("first");
+    await pool.acquire("second");
+
+    const closing = pool.close();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(ready.close).toHaveBeenCalledOnce();
+    pending.resolve(late);
+    await closing;
+    expect(late.close).toHaveBeenCalledOnce();
+  });
+
   it("closes the relays it started, and a later acquire starts a new one", async () => {
     const pool = new RelayPool({ transport: "tls" }, () => undefined);
     const first = await pool.acquire("router-key");

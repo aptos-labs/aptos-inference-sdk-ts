@@ -14,6 +14,12 @@ describe("environment proxy", () => {
     expect(() => check({ http_proxy: "http://proxy.example:3128" })).toThrow("Add 127.0.0.1 to NO_PROXY");
   });
 
+  it("names the proxy variable without including its credentials in the error", () => {
+    const checkProxy = () => check({ http_proxy: "http://test-user:test-password@proxy.example:3128" });
+    expect(checkProxy).toThrow("http_proxy is set");
+    expect(checkProxy).not.toThrow(/test-user|test-password/);
+  });
+
   it("refuses ALL_PROXY too, although OpenClaw reads it only in some paths", () => {
     expect(() => check({ ALL_PROXY: "socks5://proxy.example:1080" })).toThrow(ProxySetupError);
   });
@@ -26,7 +32,7 @@ describe("environment proxy", () => {
     expect(() => check({ HTTP_PROXY: "http://proxy.example:3128", NO_PROXY: noProxy })).not.toThrow();
   });
 
-  it.each(["localhost", "127.0.0.1:8080", "10.0.0.0/8", ""])("refuses NO_PROXY=%s, which does not cover 127.0.0.1 on every port", (noProxy) => {
+  it.each(["localhost", "127.0.0.1:8080", "10.0.0.0/8", "", " *", "* ", "localhost,*"])("refuses NO_PROXY=%j, which does not cover 127.0.0.1 on every port", (noProxy) => {
     expect(() => check({ HTTP_PROXY: "http://proxy.example:3128", NO_PROXY: noProxy })).toThrow(ProxySetupError);
   });
 
