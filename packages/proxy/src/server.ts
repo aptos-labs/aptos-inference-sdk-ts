@@ -38,8 +38,8 @@ export interface ProxyOptions {
   /** Model for requests that name a Claude model. Claude Code names one for some background requests. */
   defaultModel?: string;
   usage?: UsageTally;
-  /** Receives one line per request. The line holds no content. */
-  log?: (line: string) => void;
+  /** Receives one line per request and the status of the reply. The line holds no content. */
+  log?: (line: string, status: number) => void;
   /** Receives one line per tool type that the proxy leaves out of the requests. */
   warn?: (line: string) => void;
   /** Milliseconds of silence on a Messages stream before the proxy sends a ping. */
@@ -117,7 +117,7 @@ async function handle(req: IncomingMessage, res: ServerResponse, options: ProxyO
   if (note.failure !== undefined) options.usage?.fail(note.failure);
   const usage = note.usage;
   const counts = usage === undefined ? "" : ` in=${usage.promptTokens} cached=${usage.cachedTokens} out=${usage.completionTokens}`;
-  options.log?.(`${req.method} ${path ?? "(invalid target)"} ${res.statusCode} ${Date.now() - started}ms${note.model === undefined ? "" : ` model=${note.model}`}${counts}`);
+  options.log?.(`${req.method} ${path ?? "(invalid target)"} ${res.statusCode} ${Date.now() - started}ms${note.model === undefined ? "" : ` model=${note.model}`}${counts}`, res.statusCode);
 }
 
 /** The path that the request asks for, or undefined when the target is not a URL. */

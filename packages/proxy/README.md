@@ -87,11 +87,64 @@ aptos-inference-proxy serve --port 3301
 | OpenAI | `http://127.0.0.1:3301/v1` | `POST /chat/completions`, `POST /completions`, `POST /responses`, `GET /models` |
 | Anthropic | `http://127.0.0.1:3301` | `POST /v1/messages` |
 
-`serve` does not hold a key. Each request must carry the router API key as a bearer token or in `x-api-key`, and the proxy sends that key to the router. Chat completions, completions and the model list go to the router unchanged.
+By default, `serve` does not hold a key. Each request must carry the router API key as a bearer token or in `x-api-key`, and the proxy sends that key to the router. Chat completions, completions and the model list go to the router unchanged.
 
-If you use an HTTP proxy, add `127.0.0.1` to the `NO_PROXY` variable of the tool. Without that entry, the tool can send your prompts and the key to the HTTP proxy in clear text.
+With `--api-key-file <path> --token-file <path>`, `serve` holds the key. It reads the key from the first file and accepts only the token in the second file. If the token file is missing, `serve` makes it with a new token. The tool then gets the token, not the key.
+
+If you use an HTTP proxy, add `127.0.0.1` to the `NO_PROXY` variable of the tool. Without that entry, the tool can send your prompts and the credential to the HTTP proxy in clear text.
 
 `--default-model <id>` selects the model for requests that name a Claude model. Tools that speak the Anthropic format send such names for background requests.
+
+## Run the proxy as a service
+
+`service install` keeps the proxy running for tools that run all the time, such as an agent gateway, and for tools that you configure once, such as an editor extension. The service starts when you log in and restarts when it stops. It runs as a launchd agent on macOS and as a systemd user unit on Linux.
+
+```sh
+export APTOS_INFERENCE_API_KEY=<key>
+
+aptos-inference-proxy service install
+aptos-inference-proxy service token
+```
+
+`service install` does these steps:
+
+1. It verifies the router and checks the API key with a model list request.
+2. It stores the key and a local token in a directory that only your user can read.
+3. It starts `serve` as a service on port `3301`, or on the port that you give with `--port`.
+4. It waits until the service answers, then prints the endpoints.
+
+Configure the tool with these values:
+
+| Setting | Value |
+| --- | --- |
+| OpenAI base URL | `http://127.0.0.1:3301/v1` |
+| Anthropic base URL | `http://127.0.0.1:3301` |
+| API key | The token that `service token` prints |
+
+The tool gets the token, not the router API key. The service accepts only the token, and it sends the key to the router.
+
+| Command | Description |
+| --- | --- |
+| `service install` | Installs the service, or updates it. It takes `--port`, `--default-model`, `--api-key-file` and the connection options, and the service uses them each time it starts. An update keeps the token, so the tools that you configured continue to work. |
+| `service status` | Shows the state of the service and asks it for the model list. The exit status is 0 when the service answers. |
+| `service token` | Prints the token. |
+| `service uninstall` | Stops the service and removes it, the stored key and the token. |
+
+| File | macOS | Linux |
+| --- | --- | --- |
+| Key and token | `~/Library/Application Support/aptos-inference-proxy/` | `~/.config/aptos-inference-proxy/` |
+| Service definition | `~/Library/LaunchAgents/com.aptoslabs.inference-proxy.plist` | `~/.config/systemd/user/aptos-inference-proxy.service` |
+| Log | `~/Library/Logs/aptos-inference-proxy.log` | `journalctl --user -u aptos-inference-proxy.service` |
+
+The log has the result of the router verification and one line for each request that fails. It has no prompt or reply.
+
+- **Programs that run as your user can read the key file.** This includes the commands that an agent runs. To keep the key from an agent, run the agent as a different user.
+- **Linux servers.** systemd stops the services of a user when the user logs out, unless lingering is on. `service install` warns when it is off. To turn it on, run `sudo loginctl enable-linger $USER`.
+- **The Node.js binary and the package.** The service starts the Node.js binary and the copy of the package that ran `service install`. Install the package with `npm install -g`, not with `npx`. After you change the Node.js version or move the package, run `service install` again.
+- **Containers.** The service listens on `127.0.0.1` of the host. A tool in a container can reach it only when the container uses the network of the host.
+- **Other systems.** `service` supports macOS and Linux. On other systems, run `serve --api-key-file <path> --token-file <path>` under the service manager of the system.
+
+The service was tested end to end on macOS: install, a model request with the token, a restart after the process was killed, an update and an uninstall. On Linux, the tests check the systemd unit and the `systemctl` commands, but the service has not run on a Linux machine.
 
 ## Verify the router
 
@@ -106,10 +159,11 @@ aptos-inference-proxy verify
 | Option | Commands | Description |
 | --- | --- | --- |
 | `--model <id>` | `launch` | Model for the session. |
-| `--api-key-file <path>` | `launch` | File that holds the router API key. Default: `APTOS_INFERENCE_API_KEY`. |
-| `--port <number>` | `serve` | Local port. Default `3301`. |
-| `--default-model <id>` | `serve` | Model for requests that name a Claude model. |
-| `--quiet` | `serve` | Do not print one line per request. |
+| `--api-key-file <path>` | `launch`, `serve`, `service install` | File that holds the router API key. Default for `launch` and `service install`: `APTOS_INFERENCE_API_KEY`. `serve` needs `--token-file` with it. |
+| `--token-file <path>` | `serve` | File that holds the token that requests must carry. `serve` makes it if it is missing. |
+| `--port <number>` | `serve`, `service install` | Local port. Default `3301`. |
+| `--default-model <id>` | `serve`, `service install` | Model for requests that name a Claude model. |
+| `--quiet` | `serve` | Print a line only for a request that fails. |
 | `--enclave-url <url>` | all | Router origin. Default: the Aptos inference router. |
 | `--config-repo <repo[@tag]>` | all | Repository whose signed releases the proxy trusts. |
 | `--release-digest <sha256>` | all | Accept only this release digest. Repeat the option for several digests. |

@@ -2,10 +2,11 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import type { AddressInfo } from "node:net";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, type AddressInfo } from "node:net";
 import { constants, tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
 import { SecureClient, type SecureClientOptions, type Transport, type VerificationDocument } from "@aptos-labs/inference-sdk";
@@ -13,11 +14,33 @@ import { SecureClient, type SecureClientOptions, type Transport, type Verificati
 import { isObject } from "./chat.js";
 import { LaunchError, planLaunch, TOOLS, type LaunchPlan, type Tool } from "./launch.js";
 import { createProxy, type ProxyOptions } from "./server.js";
+import {
+  DEFAULT_PORT,
+  forget,
+  launchdPlist,
+  lingers,
+  load,
+  makePrivateDirectory,
+  manager,
+  managerState,
+  newToken,
+  readSettings,
+  removeFiles,
+  ServiceError,
+  servicePaths,
+  systemdUnit,
+  UNIT,
+  unload,
+  writePrivate,
+  type Manager,
+  type ServicePaths,
+} from "./service.js";
 import { UsageTally } from "./usage.js";
 
 const HELP = `Usage:
   aptos-inference-proxy launch <claude|codex> [options] [-- <tool arguments>]
   aptos-inference-proxy serve [options]
+  aptos-inference-proxy service <install|uninstall|status|token> [options]
   aptos-inference-proxy verify [options]
 
 launch   Verify the router, start a private local proxy, and start the tool on it.
@@ -25,7 +48,14 @@ launch   Verify the router, start a private local proxy, and start the tool on i
          The tool gets a token for this session only, not the API key.
 serve    Verify the router and serve a local endpoint for any tool:
          OpenAI format at /v1, Anthropic format at /v1/messages.
-         Each request must carry the router API key as its credential.
+         Each request must carry the router API key as its credential,
+         or, with --api-key-file and --token-file, the token in the token file.
+service  Keep serve running as a login service (launchd on macOS, systemd on Linux).
+         install    Store the router API key and a new local token, and start the service.
+                    The key comes from APTOS_INFERENCE_API_KEY or --api-key-file.
+         uninstall  Stop the service and remove it, the stored key and the token.
+         status     Show whether the service runs and answers.
+         token      Print the local token that tools send to the service.
 verify   Verify the router and print the verification document.
 
 Options for launch:
@@ -35,7 +65,13 @@ Options for launch:
 Options for serve:
   --port <number>         Local port. Default 3301.
   --default-model <id>    Model for requests that name a Claude model.
-  --quiet                 Do not print one line per request.
+  --quiet                 Print a line only for a request that fails.
+  --api-key-file <path>   Hold the router API key from this file. Needs --token-file.
+  --token-file <path>     The local token that requests must carry. serve makes the file if it is missing.
+
+Options for service install:
+  --port, --default-model, --api-key-file and the connection options. The service
+  uses them each time it starts.
 
 Connection options:
   --enclave-url <url>         Router origin. Default: the Aptos inference router.
@@ -49,6 +85,7 @@ const OPTIONS = {
   help: { type: "boolean", short: "h" },
   model: { type: "string" },
   "api-key-file": { type: "string" },
+  "token-file": { type: "string" },
   port: { type: "string" },
   "default-model": { type: "string" },
   quiet: { type: "boolean" },
@@ -105,16 +142,45 @@ async function verify(values: Values): Promise<number> {
   return 0;
 }
 
-async function serve(values: Values): Promise<number> {
-  const port = Number(values.port ?? "3301");
+function parsePort(values: Values): number {
+  const port = Number(values.port ?? String(DEFAULT_PORT));
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new CliError("--port must be a number from 0 to 65535");
-  const { client } = await connect(clientOptions(values));
-  const options: ProxyOptions = { upstream: client, warn: (line) => console.error(line) };
+  return port;
+}
+
+/** Prints every request, or with --quiet only the requests that fail. */
+function requestLog(values: Values): (line: string, status: number) => void {
+  return values.quiet === true ? (line, status) => void (status >= 400 && console.error(line)) : (line) => console.error(line);
+}
+
+/** Reads the token file, or makes it with a new token. */
+function readToken(path: string): string {
+  if (!existsSync(path)) {
+    writePrivate(path, `${newToken()}\n`);
+    console.error(`made a new token in ${path}`);
+  }
+  const token = readFileSync(path, "utf8").trim();
+  if (!/^[\x21-\x7e]+$/.test(token)) throw new CliError(`${path} does not hold a token: it is empty or has a space or a line break inside`);
+  return token;
+}
+
+async function serve(values: Values): Promise<number> {
+  const port = parsePort(values);
+  const keyFile = values["api-key-file"];
+  const tokenFile = values["token-file"];
+  if ((keyFile === undefined) !== (tokenFile === undefined)) throw new CliError("serve needs --api-key-file and --token-file together");
+  const session = keyFile === undefined || tokenFile === undefined ? undefined : { apiKey: readApiKey(values), token: readToken(tokenFile) };
+  const { client } = await connect({ ...clientOptions(values), ...(session === undefined ? {} : { apiKey: session.apiKey }) });
+  // A wrong key would make every request fail later. Find it now.
+  if (session !== undefined) await listModels(client);
+  const options: ProxyOptions = { upstream: client, warn: (line) => console.error(line), log: requestLog(values) };
+  if (session !== undefined) options.session = session;
   if (values["default-model"] !== undefined) options.defaultModel = values["default-model"];
-  if (values.quiet !== true) options.log = (line) => console.error(line);
   const proxy = await listen(options, port);
   console.error(`listening on ${proxy.origin} (OpenAI format at /v1, Anthropic format at /v1/messages)`);
-  console.error("each request must carry the router API key as its credential");
+  console.error(
+    tokenFile === undefined ? "each request must carry the router API key as its credential" : `each request must carry the token in ${tokenFile} as its credential`,
+  );
   await new Promise<void>((resolve) => {
     process.once("SIGINT", resolve);
     process.once("SIGTERM", resolve);
@@ -133,12 +199,17 @@ function readApiKey(values: Values): string {
   return key;
 }
 
-async function chooseModel(client: SecureClient, requested: string | undefined): Promise<string> {
+/** The models that the router serves. The request also checks the API key of the client. */
+async function listModels(client: SecureClient): Promise<string[]> {
   const response = await client.fetch(`${client.baseURL}/models`);
   if (!response.ok) throw new CliError(`the router refused the model list request with status ${response.status}: check the API key`);
   const body: unknown = await response.json();
   const entries = isObject(body) && Array.isArray(body.data) ? body.data : [];
-  const models = entries.flatMap((entry) => (isObject(entry) && typeof entry.id === "string" ? [entry.id] : []));
+  return entries.flatMap((entry) => (isObject(entry) && typeof entry.id === "string" ? [entry.id] : []));
+}
+
+async function chooseModel(client: SecureClient, requested: string | undefined): Promise<string> {
+  const models = await listModels(client);
   if (requested !== undefined) {
     if (models.includes(requested)) return requested;
     throw new CliError(`the router does not serve ${requested}. It serves: ${models.join(", ")}`);
@@ -236,6 +307,175 @@ async function launch(values: Values, tool: string | undefined, args: string[]):
   return code;
 }
 
+/** The path of this program. The service starts this copy. */
+function programPath(): string {
+  const path = fileURLToPath(import.meta.url);
+  if (path.includes(`${sep}_npx${sep}`)) {
+    throw new CliError("install the package with npm install -g before you install the service: npx can remove its copy of the package");
+  }
+  return path;
+}
+
+/** The serve command that the service runs. It names files, not secrets: the command line shows in the process list. */
+function serviceCommand(values: Values, paths: ServicePaths, port: number): string[] {
+  const words = [process.execPath, programPath(), "serve", "--port", String(port), "--api-key-file", paths.apiKey, "--token-file", paths.token, "--quiet"];
+  for (const name of ["default-model", "enclave-url", "config-repo", "transport", "relay-url"] as const) {
+    const value = values[name];
+    if (value !== undefined) words.push(`--${name}`, value);
+  }
+  for (const digest of values["release-digest"] ?? []) words.push("--release-digest", digest);
+  return words;
+}
+
+function definition(kind: Manager, command: string[], paths: ServicePaths): string {
+  return kind === "launchd" && paths.log !== undefined ? launchdPlist(command, paths.log) : systemdUnit(command);
+}
+
+function logHint(kind: Manager, paths: ServicePaths): string {
+  return kind === "launchd" ? `log: ${paths.log ?? "(none)"}` : `log: journalctl --user -u ${UNIT}`;
+}
+
+async function portIsFree(port: number): Promise<boolean> {
+  const server = createServer();
+  try {
+    server.listen(port, "127.0.0.1");
+    await once(server, "listening");
+    return true;
+  } catch {
+    return false;
+  } finally {
+    server.close();
+  }
+}
+
+function storedToken(paths: ServicePaths): string {
+  if (readSettings(paths) === undefined) throw new CliError("the service is not installed: run aptos-inference-proxy service install");
+  const token = existsSync(paths.token) ? readFileSync(paths.token, "utf8").trim() : "";
+  if (!/^[\x21-\x7e]+$/.test(token)) throw new CliError(`${paths.token} does not hold a token: install the service again`);
+  return token;
+}
+
+/** Asks the service for the model list. A reply checks the port, the token, the stored key and the router. */
+async function askService(port: number, token: string, timeoutMs: number): Promise<string[]> {
+  const response = await fetch(`http://127.0.0.1:${port}/v1/models`, {
+    headers: { authorization: `Bearer ${token}` },
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!response.ok) throw new CliError(`the service answered the model list request with status ${response.status}`);
+  const body: unknown = await response.json();
+  const entries = isObject(body) && Array.isArray(body.data) ? body.data : [];
+  return entries.flatMap((entry) => (isObject(entry) && typeof entry.id === "string" ? [entry.id] : []));
+}
+
+/** Waits for the service to answer. It verifies the router when it starts, which takes a few seconds. */
+async function waitForService(port: number, token: string, timeoutMs: number): Promise<string[]> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try {
+      return await askService(port, token, 10_000);
+    } catch (error) {
+      if (Date.now() > deadline) throw error;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+}
+
+async function serviceInstall(values: Values): Promise<number> {
+  const kind = manager();
+  const port = parsePort(values);
+  if (port === 0) throw new CliError("the service needs a fixed port: pass --port with a number from 1 to 65535");
+  const command = (paths: ServicePaths): string[] => serviceCommand(values, paths, port);
+  const paths = servicePaths(kind);
+  // Find a problem with the program path before anything changes.
+  command(paths);
+  const apiKey = readApiKey(values);
+  const { client } = await connect({ ...clientOptions(values), apiKey });
+  try {
+    console.error(`the router serves: ${(await listModels(client)).join(", ")}`);
+  } finally {
+    client.reset();
+  }
+  // A service from an earlier install holds the port. Stop it before the check.
+  unload(kind);
+  if (!(await portIsFree(port))) {
+    // Start the earlier service again: the install changes nothing.
+    if (existsSync(paths.definition)) load(kind, paths);
+    throw new CliError(`port ${port} is in use: pass --port with a free port`);
+  }
+  makePrivateDirectory(paths.directory);
+  writePrivate(paths.apiKey, `${apiKey}\n`);
+  const kept = existsSync(paths.token) && /^[\x21-\x7e]+$/.test(readFileSync(paths.token, "utf8").trim());
+  if (!kept) writePrivate(paths.token, `${newToken()}\n`);
+  writePrivate(paths.settings, `${JSON.stringify({ port })}\n`);
+  mkdirSync(dirname(paths.definition), { recursive: true });
+  writeFileSync(paths.definition, definition(kind, command(paths), paths));
+  load(kind, paths);
+  let models: string[];
+  try {
+    models = await waitForService(port, storedToken(paths), 60_000);
+  } catch (error) {
+    console.error(`the service was installed, but it does not answer: ${error instanceof Error ? error.message : String(error)}`);
+    console.error(logHint(kind, paths));
+    return 1;
+  }
+  console.error(`the service runs on port ${port} and serves: ${models.join(", ")}`);
+  console.error(`OpenAI format:    http://127.0.0.1:${port}/v1`);
+  console.error(`Anthropic format: http://127.0.0.1:${port}`);
+  console.error(
+    `credential: the token that aptos-inference-proxy service token prints (${kept ? "the token of the earlier install" : "a new token"})`,
+  );
+  console.error(logHint(kind, paths));
+  if (kind === "systemd" && lingers() === false) {
+    console.error(
+      "warning: systemd stops your services when you log out. To keep the service running, run: sudo loginctl enable-linger $USER",
+    );
+  }
+  return 0;
+}
+
+function serviceUninstall(): number {
+  const kind = manager();
+  const paths = servicePaths(kind);
+  unload(kind);
+  const removed = removeFiles(paths);
+  if (removed.includes(paths.definition)) forget(kind);
+  console.error(removed.length === 0 ? "the service is not installed" : `stopped the service and removed ${removed.join(" and ")}`);
+  return 0;
+}
+
+async function serviceStatus(): Promise<number> {
+  const kind = manager();
+  const paths = servicePaths(kind);
+  const settings = readSettings(paths);
+  if (settings === undefined) {
+    console.error("the service is not installed: run aptos-inference-proxy service install");
+    return 1;
+  }
+  console.error(`service: ${managerState(kind).text}, port ${settings.port}`);
+  let answers = false;
+  try {
+    console.error(`answers: the router serves ${(await askService(settings.port, storedToken(paths), 30_000)).join(", ")}`);
+    answers = true;
+  } catch (error) {
+    console.error(`does not answer: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  console.error(logHint(kind, paths));
+  return answers ? 0 : 1;
+}
+
+async function service(values: Values, args: string[]): Promise<number> {
+  const [action, ...extra] = args;
+  if (extra.length > 0) throw new CliError(`service ${action ?? ""} takes no more arguments: ${extra.join(" ")}`);
+  if (action === "install") return serviceInstall(values);
+  if (action === "uninstall") return serviceUninstall();
+  if (action === "status") return serviceStatus();
+  if (action === "token") {
+    console.log(storedToken(servicePaths(manager())));
+    return 0;
+  }
+  throw new CliError(`service needs an action: install, uninstall, status or token\n\n${HELP}`);
+}
+
 async function main(argv: string[]): Promise<number> {
   let parsed: ReturnType<typeof parseArgs<{ options: typeof OPTIONS; allowPositionals: true }>>;
   try {
@@ -250,6 +490,7 @@ async function main(argv: string[]): Promise<number> {
     return command === undefined && values.help !== true ? 2 : 0;
   }
   if (command === "launch") return launch(values, rest[0], rest.slice(1));
+  if (command === "service") return service(values, rest);
   if (rest.length > 0) throw new CliError(`${command} takes no arguments: ${rest.join(" ")}`);
   if (command === "serve") return serve(values);
   if (command === "verify") return verify(values);
@@ -261,7 +502,7 @@ main(process.argv.slice(2)).then(
     process.exitCode = code;
   },
   (error: unknown) => {
-    const plain = error instanceof CliError || error instanceof LaunchError;
+    const plain = error instanceof CliError || error instanceof LaunchError || error instanceof ServiceError;
     console.error(plain ? error.message : error instanceof Error ? `${error.name}: ${error.message}` : String(error));
     process.exitCode = 1;
   },
