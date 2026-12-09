@@ -540,3 +540,50 @@ it("rejects invalid unit arguments before stopping an existing service", async (
   expect(managerCalls()).toEqual([]);
   expect(existsSync(join(root, "loaded"))).toBe(true);
 });
+
+it.each(["missing", "malformed"])("repairs %s settings on the running service's port and keeps its token", async (condition) => {
+  Object.defineProperty(process, "platform", { value: "linux" });
+  const config = join(root, "config");
+  vi.stubEnv("XDG_CONFIG_HOME", config);
+  const directory = join(config, "aptos-inference-proxy");
+  const units = join(config, "systemd", "user");
+  mkdirSync(directory, { recursive: true });
+  mkdirSync(units, { recursive: true });
+  writeFileSync(join(units, "aptos-inference-proxy.service"), "existing unit");
+  const settings = join(directory, "service.json");
+  if (condition === "malformed") writeFileSync(settings, "{");
+  const token = join(directory, "token");
+  writeFileSync(token, "existing-token\n");
+  writeFileSync(join(directory, "api-key"), "existing-key");
+  writeFileSync(join(root, "loaded"), "");
+  serviceManager("systemctl");
+  serviceManager("loginctl", "yes");
+
+  const running = fakeService(0, token);
+  await once(running, "listening");
+  const { port } = running.address() as AddressInfo;
+  vi.doMock("../src/service.js", async (original) => {
+    const actual = await original<typeof import("../src/service.js")>();
+    return {
+      ...actual,
+      stop(...args: Parameters<typeof actual.stop>) {
+        actual.stop(...args);
+        running.close();
+      },
+      load(...args: Parameters<typeof actual.load>) {
+        actual.load(...args);
+        fakeService(port, token);
+      },
+    };
+  });
+  try {
+    expect(await cli(["service", "install", "--port", String(port)])).toBe(0);
+    expect(JSON.parse(readFileSync(settings, "utf8"))).toEqual({ port, signedProbe: true });
+    expect(readFileSync(token, "utf8")).toBe("existing-token\n");
+    const reply = await fetch(`http://127.0.0.1:${port}/v1/models`, { headers: { authorization: "Bearer existing-token" } });
+    expect(reply.status).toBe(200);
+    expect(await reply.json()).toEqual({ data: [{ id: "glm-5.3" }] });
+  } finally {
+    vi.doUnmock("../src/service.js");
+  }
+});

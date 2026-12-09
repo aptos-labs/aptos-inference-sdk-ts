@@ -414,7 +414,9 @@ async function serviceInstall(values: Values): Promise<number> {
     }
   }
   const busy = (): CliError => new CliError(`port ${port} is in use: pass --port with a free port`);
-  if (priorSettings?.port !== port && !(await portIsFree(port))) throw busy();
+  // Without readable settings, the running service may be the process holding this port.
+  const mayBePreviousPort = prior.started && (priorSettings === undefined || priorSettings.port === port);
+  if (!mayBePreviousPort && !(await portIsFree(port))) throw busy();
 
   let models: string[];
   const existingDirectory = existsSync(paths.directory);
