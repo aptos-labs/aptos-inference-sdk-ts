@@ -20,9 +20,9 @@ Set `APTOS_INFERENCE_API_KEY`. Node.js 22 or newer. The client does not run in b
 
 The usage guide that npm publishes is [`packages/sdk/README.md`](packages/sdk/README.md). It covers options, verification, the AI SDK helper, the routes the router serves, and the errors a caller handles.
 
-[`python/`](python/README.md) holds a Hermes Agent plugin. It verifies the router inside the Hermes process and pins each connection to the attested TLS key. Its installation and configuration are documented in [`python/README.md`](python/README.md).
-
 `@aptos-labs/inference-verifier` is the offline check the client uses. Its entry point is documented in [`packages/verifier/README.md`](packages/verifier/README.md). [`docs/router-support.md`](docs/router-support.md) is the route list.
+
+[`python/`](python/README.md) holds a Hermes Agent plugin. It verifies the router inside the Hermes process and pins each connection to the attested TLS key. Its installation and configuration are documented in [`python/README.md`](python/README.md).
 
 ## Acknowledgements
 
