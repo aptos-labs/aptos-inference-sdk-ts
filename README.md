@@ -28,6 +28,8 @@ The usage guide that npm publishes is [`packages/sdk/README.md`](packages/sdk/RE
 
 `@aptos-labs/inference-verifier` is the offline check the client uses. Its entry point is documented in [`packages/verifier/README.md`](packages/verifier/README.md). [`docs/router-support.md`](docs/router-support.md) is the route list.
 
+[`python/`](python/README.md) holds a Hermes Agent plugin. It verifies the router inside the Hermes process and pins each connection to the attested TLS key. Its installation and configuration are documented in [`python/README.md`](python/README.md).
+
 ## Acknowledgements
 
 The attestation and encrypted-transport design in this SDK is inspired by [Tinfoil](https://tinfoil.sh)'s open-source clients, [`tinfoil-js`](https://github.com/tinfoilsh/tinfoil-js) and [`tinfoil-go`](https://github.com/tinfoilsh/tinfoil-go), and by the [Encrypted HTTP Body Protocol](https://github.com/tinfoilsh/encrypted-http-body-protocol). Thank you to the Tinfoil team for publishing that work.

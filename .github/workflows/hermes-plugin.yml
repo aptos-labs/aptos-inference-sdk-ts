@@ -1,0 +1,125 @@
+name: Hermes Plugin
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "python/**"
+      - "packages/sdk/src/secure-client.ts"
+      - "packages/verifier/src/**"
+      - "packages/verifier/test/corpus/**"
+      - ".github/workflows/hermes-plugin.yml"
+  push:
+    branches: [main]
+    paths:
+      - "python/**"
+      - "packages/sdk/src/secure-client.ts"
+      - "packages/verifier/src/**"
+      - "packages/verifier/test/corpus/**"
+      - ".github/workflows/hermes-plugin.yml"
+
+permissions: {}
+
+concurrency:
+  group: hermes-plugin-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out code
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.11.31"
+          enable-cache: false
+
+      # The ruff version of the Hermes 1.0.0 dev group.
+      - name: Ruff
+        working-directory: python
+        run: |
+          uvx ruff@0.15.22 check --output-format=github .
+          uvx ruff@0.15.22 format --check .
+
+  test:
+    name: Tests (Python ${{ matrix.python }}, newest libraries)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - name: Check out code
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.11.31"
+          enable-cache: false
+
+      - name: Install the newest libraries
+        env:
+          PYTHON_VERSION: ${{ matrix.python }}
+        run: |
+          uv venv --python "$PYTHON_VERSION" "$RUNNER_TEMP/venv"
+          uv pip install --python "$RUNNER_TEMP/venv" openai httpx cryptography anyio pytest
+
+      - name: Run the tests
+        working-directory: python
+        run: '"$RUNNER_TEMP/venv/bin/python" -m pytest'
+
+  hermes:
+    name: Tests (Hermes Agent 1.0.0)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Check out code
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Check out Hermes Agent 1.0.0
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: NousResearch/hermes-agent
+          ref: 2e0157dd930767521e3f9ed1a7f61a7b59a0576d # v1.0.0
+          path: hermes-agent
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.11.31"
+          enable-cache: false
+
+      # Hermes runs from its source tree, so its own package is not built. Its uv settings
+      # install no dependency group by default, and pytest is in the dev group.
+      - name: Install the Hermes environment
+        working-directory: hermes-agent
+        run: uv sync --frozen --no-install-project --group dev --python 3.14
+
+      # Without HERMES_AGENT_SRC, the first run collects no test and fails with exit code 5.
+      - name: Run the tests
+        working-directory: python
+        env:
+          HERMES_AGENT_SRC: ${{ github.workspace }}/hermes-agent
+        run: |
+          ../hermes-agent/.venv/bin/python -m pytest tests/hermes
+          ../hermes-agent/.venv/bin/python -m pytest
