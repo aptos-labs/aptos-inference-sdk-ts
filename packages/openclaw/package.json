@@ -1,6 +1,6 @@
 {
   "name": "@aptos-labs/inference-openclaw",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "OpenClaw plugin for the Aptos confidential inference router. It verifies the router inside OpenClaw and sends each model request to the attested router.",
   "license": "Apache-2.0",
   "repository": {
