@@ -4,7 +4,7 @@
 
 ### Minor Changes
 
-- 4f192fa: Add `@aptos-labs/inference-openclaw`, an OpenClaw plugin. It verifies the router inside the OpenClaw process and sends each model request through a relay on `127.0.0.1` to the attested router. OpenClaw never gets the router API key.
+- 4f192fa: Add `@aptos-labs/inference-openclaw`, an OpenClaw plugin. It verifies the router inside the OpenClaw process and sends each model request through a relay on `127.0.0.1` to the attested router. OpenClaw passes the router API key to the plugin. Its model HTTP client uses a local relay token.
 
 ### Patch Changes
 
