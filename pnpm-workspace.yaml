@@ -1,2 +1,7 @@
 packages:
   - packages/*
+
+# The OpenClaw plugin declares openclaw as a peer. OpenClaw links its own copy when it installs the
+# plugin, and the tests mock it, so the workspace does not install it.
+overrides:
+  openclaw: "-"
