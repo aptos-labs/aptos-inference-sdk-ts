@@ -372,6 +372,44 @@ describe("EHBP client", () => {
     expect(seen.filter((path) => path === "/.well-known/tinfoil-attestation")).toHaveLength(2);
   });
 
+  it("cancels an EHBP retry during re-verification without interrupting another caller", async () => {
+    const reverifying = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    let verifications = 0;
+    const secure = createTestClient(
+      { enclaveURL: origin, transport: "ehbp", userCacheSecret: "cache-secret" },
+      {
+        ca: tlsCert,
+        fetchDocument: async (url, agent) => {
+          if (++verifications === 2) {
+            reverifying.resolve();
+            await gate.promise;
+          }
+          return fetchThrough(url, agent);
+        },
+        verify: () => evidence(),
+      },
+    );
+    const path = "/v1/cancelled-key-retry";
+    const abort = new AbortController();
+    try {
+      failNext = true;
+      const cancelled = secure.fetch(`${origin}${path}`, { method: "POST", body: "{}", signal: abort.signal });
+      await reverifying.promise;
+      const other = secure.fetch(`${origin}/v1/models`);
+      abort.abort();
+      await expect(cancelled).rejects.toBe(abort.signal.reason);
+      gate.resolve();
+      expect((await other).status).toBe(200);
+      expect(verifications).toBe(2);
+      expect(hits.filter((hit) => hit.url === path)).toHaveLength(1);
+    } finally {
+      gate.resolve();
+      failNext = false;
+      secure.reset();
+    }
+  });
+
   it("refuses a published key that does not match the attestation", async () => {
     rejectKeys = true;
     try {

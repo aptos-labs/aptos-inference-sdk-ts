@@ -1,0 +1,74 @@
+{
+  "name": "@aptos-labs/inference-openclaw",
+  "version": "0.0.0",
+  "description": "OpenClaw plugin for the Aptos confidential inference router. It verifies the router inside OpenClaw and sends each model request to the attested router.",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/aptos-labs/aptos-inference-sdk-ts.git",
+    "directory": "packages/openclaw"
+  },
+  "homepage": "https://github.com/aptos-labs/aptos-inference-sdk-ts/tree/main/packages/openclaw#readme",
+  "bugs": {
+    "url": "https://github.com/aptos-labs/aptos-inference-sdk-ts/issues"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "publishConfig": {
+    "provenance": true
+  },
+  "files": [
+    "dist",
+    "src",
+    "openclaw.plugin.json",
+    "README.md"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "openclaw": {
+    "extensions": [
+      "./src/index.ts"
+    ],
+    "runtimeExtensions": [
+      "./dist/index.js"
+    ],
+    "providers": [
+      "aptos"
+    ],
+    "compat": {
+      "pluginApi": ">=2026.12.4"
+    },
+    "build": {
+      "openclawVersion": "2026.12.4"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "prepack": "pnpm build",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "pnpm --filter @aptos-labs/inference-openclaw... build && vitest run"
+  },
+  "dependencies": {
+    "@aptos-labs/inference-proxy": "workspace:*",
+    "@aptos-labs/inference-sdk": "workspace:*"
+  },
+  "peerDependencies": {
+    "openclaw": ">=2026.12.4"
+  },
+  "peerDependenciesMeta": {
+    "openclaw": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@types/node": "24.10.1",
+    "typescript": "5.9.3",
+    "vitest": "5.1.0"
+  }
+}

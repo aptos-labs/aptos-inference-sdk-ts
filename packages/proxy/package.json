@@ -1,0 +1,50 @@
+{
+  "name": "@aptos-labs/inference-proxy",
+  "version": "0.0.0",
+  "description": "Local attested proxy that connects Claude Code, Codex and OpenAI-compatible tools to the Aptos confidential inference router.",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/aptos-labs/aptos-inference-sdk-ts.git",
+    "directory": "packages/proxy"
+  },
+  "homepage": "https://github.com/aptos-labs/aptos-inference-sdk-ts/tree/main/packages/proxy#readme",
+  "bugs": {
+    "url": "https://github.com/aptos-labs/aptos-inference-sdk-ts/issues"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "publishConfig": {
+    "provenance": true
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "bin": {
+    "aptos-inference-proxy": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "prepack": "pnpm build",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@aptos-labs/inference-sdk": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "24.10.1",
+    "openai": "7.54.0",
+    "typescript": "5.9.3",
+    "vitest": "5.1.0"
+  }
+}

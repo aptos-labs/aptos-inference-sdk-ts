@@ -82,6 +82,8 @@ If the router presents a different TLS key, the handshake fails before the reque
 
 Set `transport` to `"ehbp"` to encrypt each request body to the HPKE key in the attestation. `relayURL` is the HTTPS origin that receives the ciphertext. It defaults to `enclaveURL`, and it is accepted only when the transport is `"ehbp"`.
 
+Under Bun, set `transport` to `"ehbp"`. Bun does not run the TLS hook that checks the `tls` pin, so the client refuses `tls` there with an `OriginError`.
+
 ```ts
 new InferenceClient({
   transport: "ehbp",
@@ -112,6 +114,8 @@ await usageMetrics(response);
 ## Direct HTTP requests
 
 Use `SecureClient` for direct HTTP access with the same attestation verification. Its `fetch()` method accepts an absolute URL on the request origin, the router for TLS and `relayURL` for EHBP, and establishes a verified session automatically when necessary.
+
+Pass an `AbortSignal` in the fetch options to cancel a request. If the request is waiting for attestation, cancellation ends its wait immediately. Other requests can continue using the same verification.
 
 ```ts
 import { SecureClient } from "@aptos-labs/inference-sdk";

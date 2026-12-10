@@ -62,6 +62,7 @@ export async function pinnedFetch(agent: Dispatcher, url: URL, init: RequestInit
   if (init.headers !== undefined) request.headers = Array.from(new Headers(init.headers).entries());
   if (init.body != null) request.body = init.body as never;
   if (init.body instanceof ReadableStream) request.duplex = "half";
+  if (init.signal != null) request.signal = init.signal;
   try {
     const response = await undiciFetch(url, request);
     return response as unknown as Response;
