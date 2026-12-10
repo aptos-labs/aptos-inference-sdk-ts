@@ -22,6 +22,10 @@ The usage guide that npm publishes is [`packages/sdk/README.md`](packages/sdk/RE
 
 `@aptos-labs/inference-proxy` runs Claude Code, Codex and other coding tools on the router through a local proxy that verifies the router first. Its commands are documented in [`packages/proxy/README.md`](packages/proxy/README.md).
 
+`@aptos-labs/inference-opencode` is an OpenCode provider. It verifies the router inside OpenCode and needs no proxy. Its configuration is documented in [`packages/opencode/README.md`](packages/opencode/README.md).
+
+`@aptos-labs/inference-openclaw` is an OpenClaw plugin. It verifies the router inside the OpenClaw process and sends each model request through a relay in that process. Its configuration is documented in [`packages/openclaw/README.md`](packages/openclaw/README.md).
+
 `@aptos-labs/inference-verifier` is the offline check the client uses. Its entry point is documented in [`packages/verifier/README.md`](packages/verifier/README.md). [`docs/router-support.md`](docs/router-support.md) is the route list.
 
 ## Acknowledgements

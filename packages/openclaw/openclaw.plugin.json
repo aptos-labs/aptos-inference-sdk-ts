@@ -1,0 +1,57 @@
+{
+  "id": "aptos-inference",
+  "name": "Aptos confidential inference",
+  "description": "Models of the Aptos confidential inference router. The plugin verifies the router's attestation and sends each model request to the attested router.",
+  "categories": ["models"],
+  "activation": { "onStartup": false },
+  "providers": ["aptos"],
+  "providerNames": { "aptos": "Aptos confidential inference" },
+  "setup": {
+    "providers": [{ "id": "aptos", "envVars": ["APTOS_INFERENCE_API_KEY"] }]
+  },
+  "providerAuthChoices": [
+    {
+      "provider": "aptos",
+      "method": "api-key",
+      "choiceId": "aptos-api-key",
+      "choiceLabel": "Aptos inference API key",
+      "groupId": "aptos",
+      "groupLabel": "Aptos confidential inference",
+      "groupHint": "API key",
+      "optionKey": "aptosInferenceApiKey",
+      "cliFlag": "--aptos-inference-api-key",
+      "cliOption": "--aptos-inference-api-key <key>",
+      "cliDescription": "Aptos inference API key"
+    }
+  ],
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "enclaveURL": { "type": "string" },
+      "configRepo": { "type": "string" },
+      "releaseDigests": { "type": "array", "items": { "type": "string" } }
+    }
+  },
+  "modelCatalog": {
+    "providers": {
+      "aptos": {
+        "baseUrl": "https://relay-not-started.invalid/v1",
+        "api": "openai-completions",
+        "defaultModel": "glm-5.3",
+        "models": [
+          {
+            "id": "glm-5.3",
+            "name": "GLM-5.3",
+            "reasoning": true,
+            "input": ["text"],
+            "contextWindow": 262144,
+            "maxTokens": 32768,
+            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+            "compat": { "supportsUsageInStreaming": true, "maxTokensField": "max_tokens" }
+          }
+        ]
+      }
+    }
+  }
+}
