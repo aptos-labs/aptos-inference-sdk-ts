@@ -162,6 +162,10 @@ export class SecureClient {
     this.enclave = parseEnclave(options.enclaveURL ?? DEFAULT_ENCLAVE);
     const transport = options.transport ?? "tls";
     if (transport !== "tls" && transport !== "ehbp") throw new OriginError("transport must be tls or ehbp");
+    // Bun replaces undici's Agent and never runs its connect.checkServerIdentity hook, so a tls pin would not be checked.
+    if (transport === "tls" && typeof process.versions.bun === "string") {
+      throw new OriginError("the tls transport needs Node.js: under Bun, use transport ehbp");
+    }
     this.transport = transport;
     if (options.relayURL !== undefined) {
       if (transport !== "ehbp") throw new OriginError("relayURL requires transport ehbp");
@@ -210,13 +214,16 @@ export class SecureClient {
     this.session = undefined;
     this.opening = undefined;
     if (previous?.kind === "tls") void previous.agent.close();
-    void this.relayDispatcher?.close();
+    if (this.relayDispatcher !== undefined) closeAgent(this.relayDispatcher);
     this.relayDispatcher = undefined;
   }
 
   readonly fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const url = requestUrl(input);
     sameOrigin(url, this.requestOrigin);
+    if (typeof input !== "string" && !(input instanceof URL) && init?.signal === undefined) {
+      init = { ...init, signal: input.signal };
+    }
     const replayable = isReplayable(init?.body);
     try {
       return await this.send(url, init);
@@ -227,7 +234,7 @@ export class SecureClient {
   };
 
   private async send(url: URL, init?: RequestInit): Promise<Response> {
-    const session = await this.current();
+    const session = await this.current(init?.signal);
     const injected = typeof init?.body === "string" ? injectCacheSecret(init.body, url.pathname, this.cacheSecret) : undefined;
     const headers = new Headers(init?.headers);
     headers.delete("content-length");
@@ -309,8 +316,8 @@ export class SecureClient {
     }
     if (sealed !== undefined && nonceHeader === undefined && result.statusCode === 422 && allowKeyRetry && isReplayable(init.body)) {
       await result.body.arrayBuffer();
-      this.invalidate();
-      const next = await this.current();
+      if (this.session === session) this.session = undefined;
+      const next = await this.current(init.signal);
       if (next.kind !== "ehbp") throw new OriginError("the session is no longer an EHBP session");
       return this.sendEhbp(next, url, init, false);
     }
@@ -330,15 +337,27 @@ export class SecureClient {
     return response;
   }
 
-  private async current(): Promise<Session> {
+  private async current(signal?: AbortSignal | null): Promise<Session> {
+    signal?.throwIfAborted();
     const existing = this.session;
     if (existing !== undefined && this.deps().clock() < existing.expiresAt) return existing;
-    if (this.opening === undefined) this.opening = this.open(this.generation);
-    try {
-      return await this.opening;
-    } finally {
-      this.opening = undefined;
+    if (this.opening === undefined) {
+      const opening = this.open(this.generation).finally(() => {
+        if (this.opening === opening) this.opening = undefined;
+      });
+      this.opening = opening;
     }
+    const opening = this.opening;
+    if (!signal) return opening;
+    // Verification serves every caller. An abort stops only this caller's wait.
+    let onAbort: () => void;
+    const wait = new Promise<Session>((resolve, reject) => {
+      onAbort = () => reject(signal.reason);
+      if (signal.aborted) onAbort();
+      else signal.addEventListener("abort", onAbort, { once: true });
+      opening.then(resolve, reject);
+    });
+    return wait.finally(() => signal.removeEventListener("abort", onAbort));
   }
 
   private async open(generation: number): Promise<Session> {
@@ -453,13 +472,6 @@ export class SecureClient {
     });
     this.relayDispatcher = agent;
     return agent;
-  }
-
-  private invalidate(): void {
-    const previous = this.session;
-    this.session = undefined;
-    this.opening = undefined;
-    if (previous?.kind === "tls") void previous.agent.close();
   }
 
   private assertGeneration(generation: number): void {
@@ -638,7 +650,7 @@ function rememberUsage(response: Response, value: Promise<string | undefined>): 
 
 function usageFrom(
   headers: IncomingHttpHeaders,
-  trailers: Record<string, string>,
+  trailers: Record<string, string> | undefined,
   stream: ReadableStream<Uint8Array>,
 ): { stream: ReadableStream<Uint8Array>; value: Promise<string | undefined> } {
   const immediate = headerValue(headers, USAGE_RESPONSE);
@@ -677,8 +689,14 @@ function usageFrom(
   return { stream: watched, value };
 }
 
-function trailerValue(trailers: Record<string, string>, name: string): string | undefined {
-  for (const [key, value] of Object.entries(trailers)) {
+/** Bun's undici has no `close` on its Agent. */
+function closeAgent(agent: Dispatcher): void {
+  if (typeof agent.close === "function") void agent.close();
+}
+
+/** Bun's undici returns no trailers. */
+function trailerValue(trailers: Record<string, string> | undefined, name: string): string | undefined {
+  for (const [key, value] of Object.entries(trailers ?? {})) {
     if (key.toLowerCase() === name && value !== "") return value;
   }
   return undefined;

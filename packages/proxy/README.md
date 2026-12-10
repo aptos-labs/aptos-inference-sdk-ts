@@ -91,11 +91,221 @@ aptos-inference-proxy serve --port 3301
 | OpenAI | `http://127.0.0.1:3301/v1` | `POST /chat/completions`, `POST /completions`, `POST /responses`, `GET /models` |
 | Anthropic | `http://127.0.0.1:3301` | `POST /v1/messages` |
 
-`serve` does not hold a key. Each request must carry the router API key as a bearer token or in `x-api-key`, and the proxy sends that key to the router. Chat completions, completions and the model list go to the router unchanged.
+By default, `serve` does not hold a key. Each request must carry the router API key as a bearer token or in `x-api-key`, and the proxy sends that key to the router. Chat completions, completions and the model list go to the router unchanged.
 
-If you use an HTTP proxy, add `127.0.0.1` to the `NO_PROXY` variable of the tool. Without that entry, the tool can send your prompts and the key to the HTTP proxy in clear text.
+With `--api-key-file <path> --token-file <path>`, `serve` holds the key. It reads the key from the first file and accepts only the token in the second file. If the token file is missing, `serve` makes it with a new token. The tool then gets the token, not the key.
+
+If you use an HTTP proxy, add `127.0.0.1` to the `NO_PROXY` variable of the tool. Without that entry, the tool can send your prompts and the credential to the HTTP proxy in clear text.
 
 `--default-model <id>` selects the model for requests that name a Claude model. Tools that speak the Anthropic format send such names for background requests.
+
+## Run the proxy as a service
+
+`service install` keeps the proxy running for tools that run all the time, such as an agent gateway, and for tools that you configure once, such as an editor extension. The service starts when you log in and restarts when it stops. It runs as a launchd agent on macOS and as a systemd user unit on Linux.
+
+```sh
+export APTOS_INFERENCE_API_KEY=<key>
+
+aptos-inference-proxy service install
+aptos-inference-proxy service token
+```
+
+`service install` does these steps:
+
+1. It verifies the router and checks the API key with a model list request.
+2. It stores the key and a local token in a directory that only your user can read.
+3. It starts `serve` as a service on port `3301`, or on the port that you give with `--port`.
+4. It checks the model list over a direct loopback connection. The installer and service use the local token to sign a fresh challenge and its reply. The installer prints the endpoints once the service answers.
+
+Configure the tool with these values:
+
+| Setting | Value |
+| --- | --- |
+| OpenAI base URL | `http://127.0.0.1:3301/v1` |
+| Anthropic base URL | `http://127.0.0.1:3301` |
+| API key | The token that `service token` prints |
+
+The tool gets the token, not the router API key. The service accepts only the token, and it sends the key to the router.
+
+| Command | Description |
+| --- | --- |
+| `service install` | Installs the service, or updates it. It takes `--port`, `--default-model`, `--api-key-file` and the connection options, and the service uses them each time it starts. An update keeps the token, so the tools that you configured continue to work. If the replacement fails to start or answer, the installer restores the previous configuration. |
+| `service status` | Shows the manager state and asks a running service for its model list using the same authenticated loopback check as install. The exit status is 0 when the service answers. |
+| `service token` | Prints the token. |
+| `service uninstall` | Stops the service and removes it, the stored key and the token. |
+
+| File | macOS | Linux |
+| --- | --- | --- |
+| Key and token | `~/Library/Application Support/aptos-inference-proxy/` | `~/.config/aptos-inference-proxy/` |
+| Service definition | `~/Library/LaunchAgents/com.aptoslabs.inference-proxy.plist` | `~/.config/systemd/user/aptos-inference-proxy.service` |
+| Log | `~/Library/Logs/aptos-inference-proxy.log` | `journalctl --user -u aptos-inference-proxy.service` |
+
+The log has the result of the router verification and one line for each request that fails. It has no prompt or reply.
+
+- **Programs that run as your user can read the key file.** This includes the commands that an agent runs. To keep the key from an agent, run the agent as a different user.
+- **Linux servers.** systemd stops the services of a user when the user logs out, unless lingering is on. `service install` warns when it is off. To turn it on, run `sudo loginctl enable-linger $USER`.
+- **The Node.js binary and the package.** The service starts the Node.js binary and the copy of the package that ran `service install`. Install the package with `npm install -g`, not with `npx`. After you change the Node.js version or move the package, run `service install` again.
+- **Containers.** The service listens on `127.0.0.1` of the host. A tool in a container can reach it only when the container uses the network of the host.
+- **Other systems.** `service` supports macOS and Linux. On other systems, run `serve --api-key-file <path> --token-file <path>` under the service manager of the system.
+
+The service was tested end to end on macOS: install, a model request with the token, a restart after the process was killed, an update and an uninstall. On Linux, the tests check the systemd unit and the `systemctl` commands, but the service has not run on a Linux machine.
+
+## Use the service with an agent gateway
+
+OpenClaw and Hermes Agent run all the time and take requests from chat channels, schedules and the command line. To keep model traffic confidential, make the service their only model provider. Then turn off the features that send prompts, files or images to other services.
+
+Install the service first. Each agent reads the token from its environment file. The examples use `glm-5.3` as the main model. Replace `<vision-model>` with a router model that accepts images: its `multimodal` field is `true` in the model list of the service (`GET /v1/models`).
+
+The settings do not limit the shell tools of the agents. A command that an agent runs can reach any host.
+
+### OpenClaw
+
+1. Add the token to the environment file of OpenClaw:
+
+   ```sh
+   echo "APTOS_INFERENCE_PROXY_TOKEN=$(aptos-inference-proxy service token)" >> ~/.openclaw/.env
+   chmod 600 ~/.openclaw/.env
+   ```
+
+2. Merge these keys into `~/.openclaw/openclaw.json`:
+
+   ```json5
+   {
+     models: {
+       mode: "replace",
+       catalogRefresh: { enabled: false },
+       providers: {
+         aptos: {
+           baseUrl: "http://127.0.0.1:3301/v1",
+           api: "openai-completions",
+           apiKey: "${APTOS_INFERENCE_PROXY_TOKEN}",
+           models: [
+             { id: "glm-5.3", name: "GLM-5.3", input: ["text"], reasoning: true, contextWindow: 262144, maxTokens: 32768 },
+             { id: "<vision-model>", name: "<vision-model>", input: ["text", "image"], reasoning: true, contextWindow: 262144, maxTokens: 32768 },
+           ],
+         },
+       },
+     },
+     agents: {
+       defaults: {
+         model: { primary: "aptos/glm-5.3", fallbacks: [] },
+         modelPolicy: { allow: ["aptos/*"] },
+         utilityModel: "",
+         imageModel: { primary: "aptos/<vision-model>", fallbacks: [] },
+         pdfModel: { primary: "aptos/<vision-model>", fallbacks: [] },
+       },
+     },
+     tools: {
+       deny: ["group:web", "image_generate", "music_generate", "video_generate", "tts", "deep_research"],
+       media: { image: { enabled: false }, audio: { enabled: false }, video: { enabled: false } },
+     },
+     memory: { search: { provider: "none" } },
+     plugins: { enabled: false },
+     discovery: { mdns: { mode: "off" } },
+     update: { checkOnStart: false },
+     telemetry: { enabled: false },
+   }
+   ```
+
+3. Restart the OpenClaw gateway, then send a test message:
+
+   ```sh
+   openclaw agent --agent main --message "Reply with OK"
+   ```
+
+| Setting | Effect |
+| --- | --- |
+| `models.mode: "replace"` | OpenClaw uses only the providers in this file, not its built-in providers. |
+| `models.catalogRefresh.enabled: false` | OpenClaw does not download model catalog updates. |
+| `model.fallbacks: []`, `modelPolicy.allow` | A failed request does not go to another provider, and a user cannot select a model of another provider. |
+| `utilityModel: ""` | Turns off the separate model for short internal tasks, such as titles. |
+| `imageModel`, `pdfModel` | Images and PDFs go to a router model that accepts images. |
+| `tools.deny`, `tools.media` | Turns off web search and fetch, media generation, speech and media analysis. These tools send data to other services. |
+| `memory.search.provider: "none"` | Memory search uses full-text search only. It sends no text to an embedding service. |
+| `plugins.enabled: false` | No plugin loads. A plugin can make its own connections. |
+| `discovery.mdns.mode: "off"` | The gateway does not announce itself on the local network. |
+| `update.checkOnStart: false`, `telemetry.enabled: false` | No update check and no usage statistics. |
+
+- **GitHub CLI.** When `gh` is installed, the gateway runs `gh auth status` when it starts. This call goes to GitHub with your GitHub login. It sends no prompt.
+- **Chat channels.** A chat channel, such as Telegram or Slack, carries your messages and the replies through the servers of its provider. Chat channels were not tested with `plugins.enabled: false`. If a channel does not start, set `plugins.enabled: true` and list only the plugins that you use in `plugins.allow`.
+
+### Hermes Agent
+
+1. Add the token to the environment file of Hermes Agent:
+
+   ```sh
+   echo "APTOS_INFERENCE_PROXY_TOKEN=$(aptos-inference-proxy service token)" >> ~/.hermes/.env
+   chmod 600 ~/.hermes/.env
+   ```
+
+2. Edit the active profile's `config.yaml` (normally `~/.hermes/config.yaml`). Keep `_config_version` and your unrelated settings. **Replace the existing `providers.aptos`, `model`, `auxiliary` and `delegation` mappings** with the ones below. Apply the other settings shown to their existing sections.
+
+   This clears old providers, endpoints, credentials and fallback chains for every auxiliary task and for subagents. For example, an old `auxiliary.title_generation.base_url` can receive conversation text even after you change the main provider. You can carry over preferences such as timeouts and title language. If your profile has model overrides for particular channels, sessions or scheduled jobs, clear them or point them to Aptos before using those routes.
+
+   On older profiles, also remove the top-level `fallback_model`, any entry named `aptos` in the legacy `custom_providers` list, and any `compression.summary_provider`, `compression.summary_model` or `compression.summary_base_url`. Hermes can still read or migrate those routes.
+
+   ```yaml
+   providers:
+     aptos:
+       api: http://127.0.0.1:3301/v1
+       key_env: APTOS_INFERENCE_PROXY_TOKEN
+       transport: chat_completions
+       discover_models: false
+       models:
+         glm-5.3: {context_length: 262144, supports_vision: false}
+         <vision-model>: {context_length: 262144, supports_vision: true}
+   model:
+     provider: custom:aptos
+     default: glm-5.3
+   agent:
+     image_input_mode: text
+     disabled_toolsets: [web, search, browser, image_gen, video_gen, tts, x_search, computer_use]
+   fallback_providers: []
+   delegation:
+     fallback_providers: []
+   auxiliary:
+     title_generation: {provider: main}
+     compression: {provider: main}
+     vision: {provider: aptos, model: <vision-model>}
+   web: {keyless_fallback: false, keyless_rescue: false}
+   stt: {enabled: false}
+   auth: {adopt_external_logins: false}
+   nous: {guest: false}
+   updates: {check: false}
+   model_catalog: {enabled: false}
+   telemetry: {shared_metrics: {enabled: false, send: false}}
+   security: {allow_lazy_installs: false}
+   ```
+
+3. Replace `<vision-model>` in both places with a router model that accepts images. Restart any running Hermes gateway, start a fresh session, and send a test message:
+
+   ```sh
+   hermes -z "Reply with OK"
+   ```
+
+| Setting | Effect |
+| --- | --- |
+| `discover_models: false` | Hermes uses the model list in this file. |
+| `fallback_providers: []`, `delegation.fallback_providers: []` | A failed request does not go to another provider, also not for a subagent. |
+| `auxiliary.title_generation`, `auxiliary.compression` | Session titles and conversation summaries use the main Aptos model. Other text tasks use the Hermes 1.0.0 default of following the main model. |
+| `auxiliary.vision` | Images go to a router model that accepts images. Without this key, Hermes can select a vision model of another provider. |
+| `image_input_mode: text` | The vision model describes each image, and the main model gets the description. When the main model accepts images, use `native` to send images to it directly. |
+| `disabled_toolsets` | Turns off web search, the browser, media generation, speech, X search and computer use. These tools send data to other services. |
+| `web.keyless_fallback: false`, `web.keyless_rescue: false` | Web tools do not fall back to free search services. |
+| `stt.enabled: false` | Speech-to-text does not send audio to a transcription service. |
+| `auth.adopt_external_logins: false` | Hermes does not use the logins of other tools on your machine. |
+| `nous.guest: false` | Hermes does not set up the free Nous account. |
+| `updates.check`, `model_catalog`, `telemetry.shared_metrics` | No update check, no model catalog download and no usage statistics. |
+| `security.allow_lazy_installs: false` | Hermes does not install packages from PyPI when you turn on a feature. |
+
+- **Endpoint probes.** Hermes checks the type of the endpoint with requests such as `GET /api/tags` and `GET /version`. The service answers 404, and its log shows these requests as failed.
+- **Model metadata.** Hermes can download model metadata from models.dev. No setting turns this off. The tests did not show it, because each model in the file sets `context_length`.
+- **System settings.** Settings in `/etc/hermes` override your file. On a shared machine, check that folder.
+- **Messaging platforms.** A messaging platform, such as Telegram or Discord, carries your messages and the replies through the servers of its provider.
+
+### What was tested
+
+OpenClaw 2026.12.4 on Node.js 24.23.0 and Hermes Agent 1.0.0 on Python 3.14.6, on macOS, with the service as the only model provider. For each agent: a reply, a tool call and a turn through its gateway. For Hermes: an image through the vision model. The agents ran in a macOS sandbox that blocked all outbound connections except loopback, and through a local HTTP proxy that logged each destination. With the settings above, Hermes made no outbound connection. In the runs through the logging proxy, OpenClaw made only the `gh auth status` call. Chat channels were not tested.
 
 ## Verify the router
 
@@ -110,10 +320,11 @@ aptos-inference-proxy verify
 | Option | Commands | Description |
 | --- | --- | --- |
 | `--model <id>` | `launch` | Model for the session. |
-| `--api-key-file <path>` | `launch` | File that holds the router API key. Default: `APTOS_INFERENCE_API_KEY`. |
-| `--port <number>` | `serve` | Local port. Default `3301`. |
-| `--default-model <id>` | `serve` | Model for requests that name a Claude model. |
-| `--quiet` | `serve` | Do not print one line per request. |
+| `--api-key-file <path>` | `launch`, `serve`, `service install` | File that holds the router API key. Default for `launch` and `service install`: `APTOS_INFERENCE_API_KEY`. `serve` needs `--token-file` with it. |
+| `--token-file <path>` | `serve` | File that holds the token that requests must carry. `serve` makes it if it is missing. |
+| `--port <number>` | `serve`, `service install` | Local port. Default `3301`. |
+| `--default-model <id>` | `serve`, `service install` | Model for requests that name a Claude model. |
+| `--quiet` | `serve` | Print a line only for a request that fails. |
 | `--enclave-url <url>` | all | Router origin. Default: the Aptos inference router. |
 | `--config-repo <repo[@tag]>` | all | Repository whose signed releases the proxy trusts. |
 | `--release-digest <sha256>` | all | Accept only this release digest. Repeat the option for several digests. |

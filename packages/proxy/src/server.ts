@@ -17,6 +17,7 @@ import {
 } from "./chat.js";
 import { anthropicError, chatToMessage, MessageStream, messagesToChat } from "./messages.js";
 import { ResponseBuilder, responsesToChat } from "./responses.js";
+import { answerModelProbe, PROBE_HEADER } from "./service-probe.js";
 import { formatEvent, sseData, type SseEvent } from "./sse.js";
 import type { UsageTally } from "./usage.js";
 
@@ -38,8 +39,8 @@ export interface ProxyOptions {
   /** Model for requests that name a Claude model. Claude Code names one for some background requests. */
   defaultModel?: string;
   usage?: UsageTally;
-  /** Receives one line per request. The line holds no content. */
-  log?: (line: string) => void;
+  /** Receives one content-free line per request, the HTTP status and whether the exchange failed. */
+  log?: (line: string, status: number, failed: boolean) => void;
   /** Receives one line per tool type that the proxy leaves out of the requests. */
   warn?: (line: string) => void;
   /** Milliseconds of silence on a Messages stream before the proxy sends a ping. */
@@ -99,7 +100,7 @@ async function handle(req: IncomingMessage, res: ServerResponse, options: ProxyO
     if (probe && (path === "/" || path === "/health" || path === "/api/hello")) {
       sendJson(res, 200, { status: "ok" });
     } else {
-      const authorization = authorize(req, options);
+      const authorization = authorize(req, res, path, options);
       authorized = true;
       await route({ req, res, options, path, family, authorization, signal: controller.signal, warned, note });
     }
@@ -117,7 +118,9 @@ async function handle(req: IncomingMessage, res: ServerResponse, options: ProxyO
   if (note.failure !== undefined) options.usage?.fail(note.failure);
   const usage = note.usage;
   const counts = usage === undefined ? "" : ` in=${usage.promptTokens} cached=${usage.cachedTokens} out=${usage.completionTokens}`;
-  options.log?.(`${req.method} ${path ?? "(invalid target)"} ${res.statusCode} ${Date.now() - started}ms${note.model === undefined ? "" : ` model=${note.model}`}${counts}`);
+  const failed = res.statusCode >= 400 || note.failure !== undefined;
+  const outcome = failed && res.statusCode < 400 ? " failed" : "";
+  options.log?.(`${req.method} ${path ?? "(invalid target)"} ${res.statusCode} ${Date.now() - started}ms${note.model === undefined ? "" : ` model=${note.model}`}${counts}${outcome}`, res.statusCode, failed);
 }
 
 /** The path that the request asks for, or undefined when the target is not a URL. */
@@ -148,7 +151,13 @@ function sameSecret(left: string, right: string): boolean {
   return timingSafeEqual(digest(left), digest(right));
 }
 
-function authorize(req: IncomingMessage, options: ProxyOptions): string {
+function authorize(req: IncomingMessage, res: ServerResponse, path: string, options: ProxyOptions): string {
+  const probe = req.headers[PROBE_HEADER];
+  if (probe !== undefined) {
+    if (req.method !== "GET" || path !== "/v1/models" || options.session === undefined) throw new RequestError(401, "invalid service probe");
+    res.setHeader(PROBE_HEADER, answerModelProbe(probe, req.socket.localPort, options.session.token));
+    return `Bearer ${options.session.apiKey}`;
+  }
   const presented = credential(req);
   // Always send an explicit credential: the SDK client would otherwise add the key from its own environment.
   if (presented === undefined) throw new RequestError(401, "no credential: send it as a bearer token or in x-api-key");
