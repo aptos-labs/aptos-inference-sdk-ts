@@ -1,0 +1,13 @@
+# @aptos-labs/inference-opencode
+
+## 0.1.0
+
+### Minor Changes
+
+- 4f192fa: Add `@aptos-labs/inference-opencode`, an OpenCode provider. It verifies the router inside OpenCode and sends each model request to the attested router. Under Bun, the runtime of OpenCode, it uses the `ehbp` transport.
+
+### Patch Changes
+
+- Updated dependencies [4f192fa]
+- Updated dependencies [4f192fa]
+  - @aptos-labs/inference-sdk@0.4.1

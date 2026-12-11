@@ -1,6 +1,6 @@
 {
   "name": "@aptos-labs/inference-proxy",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "Local attested proxy that connects Claude Code, Codex and OpenAI-compatible tools to the Aptos confidential inference router.",
   "license": "Apache-2.0",
   "repository": {

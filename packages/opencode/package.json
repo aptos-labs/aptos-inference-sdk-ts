@@ -1,6 +1,6 @@
 {
   "name": "@aptos-labs/inference-opencode",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "OpenCode provider for the Aptos confidential inference router. It verifies the router inside OpenCode and sends each request to the attested router.",
   "license": "Apache-2.0",
   "repository": {
