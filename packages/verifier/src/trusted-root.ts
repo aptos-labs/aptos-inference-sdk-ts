@@ -1,4 +1,5 @@
-{
+// Sigstore public-good trusted root.
+export const TRUSTED_ROOT = {
   "mediaType": "application/vnd.dev.sigstore.trustedroot+json;version=0.1",
   "tlogs": [
     {
@@ -123,4 +124,4 @@
       }
     }
   ]
-}
+};
