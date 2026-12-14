@@ -36,9 +36,11 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@peculiar/x509": "1.14.3"
+    "@noble/curves": "2.4.0",
+    "@noble/hashes": "2.4.0"
   },
   "devDependencies": {
+    "@peculiar/x509": "1.14.3",
     "@types/node": "24.10.1",
     "typescript": "5.9.3",
     "vitest": "5.1.0"

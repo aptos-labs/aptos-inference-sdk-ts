@@ -39,6 +39,9 @@
   "dependencies": {
     "@ai-sdk/openai-compatible": "3.0.87",
     "@aptos-labs/inference-verifier": "workspace:*",
+    "@noble/ciphers": "2.4.0",
+    "@noble/curves": "2.4.0",
+    "@noble/hashes": "2.4.0",
     "ai": "7.0.166",
     "openai": "7.54.0",
     "undici": "7.30.1",
