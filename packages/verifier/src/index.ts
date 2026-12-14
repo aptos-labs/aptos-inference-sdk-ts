@@ -12,8 +12,9 @@ export function verifyRouterDocument(bytes: Uint8Array, nonce: Uint8Array, repo:
 }
 
 /**
- * Verifies a router attestation document under `policy`, one step at a time. Each `next()` runs the
- * step it returned before; a `VerificationError` it throws belongs to that step.
+ * Verifies a router attestation document under `policy`, one step at a time. Each `next()` returns the
+ * name of the next step before running it. A `VerificationError` thrown by `next()` belongs to the step
+ * returned last.
  */
 export function verifyRouterSteps(
   bytes: Uint8Array,

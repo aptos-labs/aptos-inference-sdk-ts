@@ -129,7 +129,6 @@ export function pemCertificates(text: string, category: VerificationCategory): C
   return blocks.map((block) => parseCertificate(decodeCanonicalBase64(block[1]!.replace(/\s/g, ""), "PEM certificate"), category));
 }
 
-/** The certificate's signature verifies under the issuer's key. */
 export function signedBy(cert: Certificate, issuer: Certificate): boolean {
   return verifySigned(issuer.publicKey, cert.signatureAlgorithm, cert.tbs, cert.signature);
 }

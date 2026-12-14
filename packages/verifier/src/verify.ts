@@ -61,10 +61,6 @@ export function verifyRouterDocument(
   }
 }
 
-/**
- * Verifies like `verifyRouterDocument` with `policy` applied, yielding each step before it runs.
- * Drive it with `next()`: an error thrown by `next()` belongs to the step yielded last.
- */
 export function* verifyRouterSteps(
   bytes: Uint8Array,
   nonce: Uint8Array,

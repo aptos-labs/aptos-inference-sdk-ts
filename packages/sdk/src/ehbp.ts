@@ -111,7 +111,6 @@ export class FrameOpener {
     return this.sequence;
   }
 
-  /** The failure that stopped this body, if any. */
   get error(): ChannelError | undefined {
     return this.failure;
   }

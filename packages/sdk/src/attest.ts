@@ -97,7 +97,7 @@ class Failed extends Error {
 
 /**
  * Attests the router at `origin` once with a fresh nonce and opens an EHBP channel to the attested key.
- * Every outcome resolves to a Check; it rejects only for invalid arguments.
+ * Every outcome resolves to a Check. It rejects only for invalid arguments.
  */
 export async function attest(options: AttestOptions): Promise<Check> {
   const { origin, policy, fetch, randomBytes, now, signal } = options;
@@ -151,7 +151,7 @@ export async function attest(options: AttestOptions): Promise<Check> {
 
 /**
  * Checks a recording offline at its recorded time, key binding included. The verdict carries no
- * channel: a recording never stands in for a live attestation.
+ * channel, so a recording never stands in for a live attestation.
  */
 export function verifyRecording(recording: Recording, policy: RouterPolicy): Verdict {
   const progress = new Progress(undefined);
