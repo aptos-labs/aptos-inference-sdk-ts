@@ -2,7 +2,7 @@
 
 `@aptos-labs/inference-sdk` is a TypeScript client for the Aptos confidential inference router. It exposes an OpenAI-compatible API and verifies the router's attestation before sending inference requests. Verification uses a document served by the router, including the Intel collateral required to validate its hardware evidence. Subsequent requests use TLS connections pinned to the attested public key, or encrypt their bodies to the attested HPKE key.
 
-The package is distributed as an ECMAScript module (ESM) and requires Node.js 22 or later. Browser runtimes are not supported.
+The package is distributed as an ECMAScript module (ESM) and requires Node.js 22 or later. Browser runtimes are not supported. React Native apps use the [`react-native` entry](#react-native) instead.
 
 ## Installation
 
@@ -147,6 +147,119 @@ const result = await generateText({
 
 `createInferenceAI(apiKey?, options?)` completes attestation verification before returning the provider function. The optional second argument accepts `enclaveURL`, `configRepo`, `releaseDigests`, `userCacheSecret`, `transport`, `relayURL`, and `requestUsageMetrics`, with the same defaults as `InferenceClient`.
 
+## React Native
+
+`@aptos-labs/inference-sdk/react-native` attests the router and opens an EHBP channel without Node.js APIs. It does not use `Buffer`, Web Crypto, `URL`, web streams, or undici, so the app needs no polyfills. The app supplies the network, the random bytes, and the clock. The SDK runs one attestation per call and never retries.
+
+```ts
+import { attest, type ByteFetch } from "@aptos-labs/inference-sdk/react-native";
+import { getRandomBytes } from "expo-crypto";
+
+const byteFetch: ByteFetch = async ({ url, method, headers, body, signal }) => {
+  const response = await fetch(url, { method, headers, body, signal, redirect: "manual" });
+  return { status: response.status, headers: [...response.headers], url: response.url, body: response.body };
+};
+
+const controller = new AbortController();
+const check = await attest({
+  origin: "https://router.inference.aptoslabs.com",
+  policy: {
+    repo: "aptos-labs/confidential-model-router",
+    editionFloor: 20,
+    releases: [{ tag: "v0.0.175-aptos.10", rtmr1: "…", rtmr2: "…" }],
+    entries: [{ name: "small_0d_v011", mrtd: "…", rtmr0: "…" }],
+  },
+  fetch: byteFetch,
+  randomBytes: getRandomBytes,
+  now: Date.now,
+  signal: controller.signal,
+  onStep: ({ step, status }) => console.log(step, status),
+});
+```
+
+### Options
+
+| Option | Description |
+| --- | --- |
+| `origin` | `https://host` or `https://host:port` with a lowercase host. Any other value makes `attest` reject with a `TypeError`. |
+| `policy` | The `RouterPolicy` described below. |
+| `fetch` | Sends one request and returns its status, headers, final URL, and a body with `getReader()`. It must not follow redirects. A response whose `url` differs from the request URL counts as a redirect. |
+| `randomBytes` | Returns `n` bytes from a cryptographically secure generator. `attest` draws 32 bytes for the nonce. Each sealed request draws 32 bytes for its ephemeral key. |
+| `now` | Milliseconds since the epoch. |
+| `signal` | Abort signal. An abort ends the attestation with the `aborted` code. |
+| `onStep` | Receives `{ step, status }` for each step as `running`, then `passed` or `failed`. |
+
+`RouterPolicy` narrows what the verifier accepts. Every check of [`@aptos-labs/inference-verifier`](../verifier/README.md) still runs.
+
+| Field | Description |
+| --- | --- |
+| `repo` | `owner/name` of the repository whose signed releases are accepted. |
+| `editionFloor` | Lowest TCB evaluation data number accepted for both the TCB info and the QE identity. The verifier's own minimum of 19 still applies. |
+| `releases` | Accepted `{ tag, rtmr1, rtmr2 }` pairs. RTMR1 and RTMR2 must both match one entry. `tag` is a label and is not compared to the attested tag. |
+| `entries` | Accepted `{ name, mrtd, rtmr0 }` pairs. MRTD and RTMR0 must both match one entry. `name` is a label and is not compared to the catalog name. |
+
+Registers are 96 lowercase hexadecimal characters.
+
+### Steps
+
+`ATTEST_STEPS` lists the steps in order. Between steps, `attest` yields to the event loop so a UI can render progress.
+
+| Step | Checks |
+| --- | --- |
+| `document` | Fetches `/.well-known/tinfoil-attestation` with a fresh nonce, up to 4 MiB, and checks the V3 envelope, nonce, and report-data hashes. |
+| `signatures` | Intel root and PCK revocation lists, the PCK certificate chain, the QE report signature and binding, and the quote signature. |
+| `collateral` | TCB info and QE identity signatures, chains, and dates, the FMSPC, `UpToDate` platform, module, and QE levels, and both editions against the floor. |
+| `tdFields` | Report data, zero launch inputs, and the SDK's TDX policy. |
+| `measurements` | Sigstore code and hardware provenance, then the policy's release and hardware pairs. |
+| `keyBinding` | Fetches `/.well-known/hpke-keys`, up to 1 KiB, and requires the attested HPKE key. |
+
+### Results and recordings
+
+`attest` resolves to a `Check` for every outcome. A passing check carries `channel` and `evidence`. `evidence` is the verifier's `RouterEvidence` with `matched`, the policy labels of the release and hardware pairs that matched. A failing check carries `error` with `step`, `code`, `category`, `status`, `measured`, and `message`.
+
+| Code | Condition |
+| --- | --- |
+| `aborted` | The signal aborted. |
+| `document-unavailable` | The attestation request failed, redirected, answered with a non-2xx status, or returned an empty or oversized body. `status` holds the HTTP status when a response arrived. |
+| `edition-below-floor` | A signed edition is below the floor. |
+| `release-not-pinned` | RTMR1 and RTMR2 match no `releases` entry. `measured` holds the verified registers. |
+| `hardware-not-pinned` | MRTD and RTMR0 match no `entries` entry. `measured` holds the verified registers. |
+| `key-config-unavailable` | The key configuration request failed, redirected, or answered with a non-2xx status. |
+| `key-config-invalid` | The key configuration is not exactly one X25519, HKDF-SHA256, and AES-256-GCM configuration, or exceeds 1 KiB. |
+| `key-config-mismatch` | The published HPKE key is not the attested key. |
+| `recording-invalid` | `verifyRecording` received data that is not a version 1 recording. |
+| `verification-failed` | Any other check failed. `category` holds the verifier category. |
+
+Every check also carries `recording`, a JSON-safe record of what arrived: the origin, the nonce, the time, the attestation document and key configuration as base64, and their HTTP statuses. `verifyRecording(recording, policy)` repeats every check offline at the recorded time and returns `{ ok: true, evidence }` or `{ ok: false, error }`. It never returns a channel, so a stored recording cannot stand in for a live attestation.
+
+### Channel
+
+`channel.request({ path, method, headers, body, signal })` sends one request to `origin + path` and returns the same response shape as `fetch`.
+
+- A request without a body, such as `GET /v1/models`, goes out unchanged, and its response comes back unchanged.
+- A non-empty body is sealed to the attested HPKE key with a fresh ephemeral key. The response body is decrypted as frames authenticate. Status and headers are kept, except `content-length`. `request` resolves only after the first frame authenticates.
+- The caller sets `Authorization`. The SDK never resends a request.
+- `channel.expiresAt` is the earlier of the collateral expiry and one hour after the attestation started, in milliseconds.
+- Errors that `fetch` or the body reader throw reach the caller unchanged.
+
+Other failures throw `ChannelError`, a `KeyConfigError` with a `code` and the response `status` when one arrived:
+
+| Code | Condition |
+| --- | --- |
+| `expired` | The channel expired. Nothing was sent. |
+| `cross-origin` | `path` is not an origin-relative path. Nothing was sent. |
+| `invalid-input` | The caller set an `ehbp-*` header. Nothing was sent. |
+| `redirect` | The response is a redirect, or its URL differs from the request URL. |
+| `key-config` | A sealed request received the plaintext `422` key-configuration problem (`urn:ietf:params:ehbp:error:key-config`). The router read nothing, so attest again and resend. |
+| `unencrypted` | A sealed request received any other response without `Ehbp-Response-Nonce`. |
+| `malformed` | The response nonce is not one 32-byte hexadecimal value, or a frame exceeds 64 MiB. |
+| `truncated` | The body ended inside a frame, or before any frame authenticated. |
+| `authentication` | A frame failed authentication. |
+
+After a body read fails, every later read throws the same error. Frames that authenticated before the failure are still delivered.
+
+`@aptos-labs/inference-sdk/ehbp` exports the EHBP primitives the channel uses, such as `sealRequest`, `sealResponse`, `acceptRequest`, `openResponse`, and `parseKeyConfig`, for tests and servers.
+
 ## Supported endpoints
 
 The router currently implements the following inference endpoints:
@@ -168,7 +281,7 @@ The SDK exports the following error classes for failures in configuration, sessi
 | `ReleaseNotPinnedError` | The attested release digest is absent from `releaseDigests`. `releaseDigest` is the digest the router presented. |
 | `RedirectRefusedError` | The router returns a redirect response. |
 | `PinMismatchError` | A TLS key mismatch cannot be recovered because the request body is not replayable or the retry also fails its pin check. |
-| `KeyConfigError` | The published HPKE key does not match the attestation, a successful response to an encrypted request is not encrypted, or an encrypted response fails to decrypt. |
+| `KeyConfigError` | The published HPKE key does not match the attestation, a successful response to an encrypted request is not encrypted, or an encrypted response fails to decrypt. A decryption failure is a `ChannelError`, the subclass described under [Channel](#channel). |
 | `NotReadyError` | A verification document is requested without an active verified session. |
 | `SessionClosedError` | `reset()` invalidates a verification attempt while it is still in progress. |
 
