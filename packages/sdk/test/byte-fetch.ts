@@ -5,7 +5,7 @@ export interface FakeResponse extends ByteResponse {
   settled(): boolean;
 }
 
-/** A response whose body arrives in the given chunks. */
+/** A response whose body arrives in the given chunks. Like a ReadableStream, it hands out one reader. */
 export function respond(
   url: string,
   status: number,
@@ -28,11 +28,17 @@ export function respond(
       queue.length = 0;
     },
   };
+  let locked = false;
+  const getReader = (): ByteReader => {
+    if (locked) throw new TypeError("ReadableStream is locked");
+    locked = true;
+    return reader;
+  };
   return {
     status,
     headers,
     url,
-    body: chunks === null ? null : { getReader: () => reader },
+    body: chunks === null ? null : { getReader },
     settled: () => settled,
   };
 }

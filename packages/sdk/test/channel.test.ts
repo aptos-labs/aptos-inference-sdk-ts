@@ -6,7 +6,7 @@ import { describe, expect, it } from "vitest";
 import { openChannel } from "../src/channel.js";
 import { acceptRequest, sealResponse } from "../src/ehbp.js";
 import { ChannelError, type ByteRequest, type ChannelRequest } from "../src/react-native.js";
-import { fakeFetch, readBody, respond, split, type Handler } from "./byte-fetch.js";
+import { fakeFetch, readBody, respond, split, type FakeResponse, type Handler } from "./byte-fetch.js";
 
 const pair = generateKeyPairSync("x25519");
 const publicKey = new Uint8Array(pair.publicKey.export({ type: "spki", format: "der" }).subarray(-32));
@@ -100,6 +100,19 @@ describe("channel.request", () => {
     expect(await failure(channel(() => json).opened.request(post()))).toMatchObject({ code: "unencrypted", status: 422 });
   });
 
+  it("refuses an unrelated plaintext 422 from a real ReadableStream body", async () => {
+    for (const type of ["application/json", "application/problem+json"]) {
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(text('{"type":"about:blank","detail":"bad field"}'));
+          controller.close();
+        },
+      });
+      const answer = { status: 422, headers: [["content-type", type]] as [string, string][], url: chat, body: stream };
+      expect(await failure(channel(() => answer).opened.request(post()))).toMatchObject({ code: "unencrypted", status: 422 });
+    }
+  });
+
   it("refuses plaintext answers to a sealed request", async () => {
     for (const status of [200, 401, 502]) {
       const answer = respond(chat, status, [], [text("plaintext")]);
@@ -140,6 +153,18 @@ describe("channel.request", () => {
     const error = await failure(reader.read());
     expect(error.code).toBe("authentication");
     await expect(reader.read()).rejects.toBe(error);
+  });
+
+  it("ends the body on cancel and drops frames already decrypted", async () => {
+    const whole = (body: Uint8Array) => [body];
+    const handler = encrypted(200, [text("first"), text("second"), text("third")], whole);
+    let source: FakeResponse | undefined;
+    const response = await channel((request) => (source = handler(request) as FakeResponse)).opened.request(post());
+    const reader = response.body!.getReader();
+    expect(new TextDecoder().decode((await reader.read()).value)).toBe("first");
+    await reader.cancel();
+    expect(await reader.read()).toEqual({ done: true });
+    expect(source!.settled()).toBe(true);
   });
 
   it("fails a body that ends inside a frame as truncated", async () => {

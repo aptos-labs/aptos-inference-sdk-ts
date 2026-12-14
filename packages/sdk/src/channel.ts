@@ -100,7 +100,7 @@ async function send(options: ChannelOptions, request: ChannelRequest): Promise<B
     if (response.status === 422 && (await isKeyConfigProblem(response))) {
       throw new ChannelError("key-config", "the router could not open the request with the attested key", 422);
     }
-    await discard(response);
+    if (response.status !== 422) await discard(response);
     throw new ChannelError("unencrypted", `the router answered ${response.status} without encryption`, response.status);
   }
   const nonce = nonces.length === 1 ? nonces[0]![1] : "";
@@ -151,10 +151,12 @@ function decrypted(source: ByteReader, opener: FrameOpener, buffered: Uint8Array
       taken = true;
       const queue = buffered;
       let ended = false;
+      let cancelled = false;
       let failure: unknown;
       return {
         async read() {
           for (;;) {
+            if (cancelled) return { done: true };
             if (failure !== undefined) throw failure;
             const value = queue.shift();
             if (value !== undefined) return { done: false, value };
@@ -165,6 +167,7 @@ function decrypted(source: ByteReader, opener: FrameOpener, buffered: Uint8Array
             }
             if (ended) return { done: true };
             const next = await source.read();
+            if (cancelled) return { done: true };
             try {
               if (next.done) {
                 opener.end();
@@ -179,6 +182,8 @@ function decrypted(source: ByteReader, opener: FrameOpener, buffered: Uint8Array
           }
         },
         cancel(reason?: unknown) {
+          cancelled = true;
+          queue.length = 0;
           return source.cancel(reason);
         },
       };
@@ -186,6 +191,7 @@ function decrypted(source: ByteReader, opener: FrameOpener, buffered: Uint8Array
   };
 }
 
+/** Reads or cancels the body either way. */
 async function isKeyConfigProblem(response: ByteResponse): Promise<boolean> {
   const type = response.headers.find(([name]) => name.toLowerCase() === "content-type")?.[1];
   if (type?.split(";")[0]?.trim().toLowerCase() !== "application/problem+json" || response.body === null) {
