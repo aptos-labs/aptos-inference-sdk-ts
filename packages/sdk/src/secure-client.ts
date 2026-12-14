@@ -13,8 +13,6 @@ import {
   ENCAPSULATED_KEY,
   KEYS_PATH,
   RESPONSE_NONCE,
-  USAGE_REQUEST,
-  USAGE_RESPONSE,
 } from "./ehbp.js";
 import {
   KeyConfigError,
@@ -31,6 +29,8 @@ import { pinnedAgent, pinnedFetch, pinnedRequest, recordingAgent } from "./trans
 export const DEFAULT_ENCLAVE = "https://router.inference.aptoslabs.com";
 export const DEFAULT_REPO = "aptos-labs/confidential-model-router";
 const ATTESTATION_PATH = "/.well-known/tinfoil-attestation";
+const USAGE_REQUEST = "x-tinfoil-request-usage-metrics";
+const USAGE_RESPONSE = "x-tinfoil-usage-metrics";
 const HOUR_SECONDS = 60 * 60;
 
 export type Transport = "tls" | "ehbp";

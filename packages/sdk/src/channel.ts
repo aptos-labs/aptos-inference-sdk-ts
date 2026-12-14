@@ -1,0 +1,217 @@
+import type { PinnedRouterEvidence } from "@aptos-labs/inference-verifier";
+
+import { fromHex, hex } from "./bytes.js";
+import { ENCAPSULATED_KEY, KEY_CONFIG_PROBLEM, RESPONSE_NONCE, responseOpener, sealRequest, type FrameOpener } from "./ehbp.js";
+import { ChannelError } from "./errors.js";
+
+/** The parts of an `AbortSignal` the SDK uses. */
+export interface AbortSignalLike {
+  readonly aborted: boolean;
+  addEventListener(type: "abort", listener: () => void, options?: { once?: boolean }): void;
+  removeEventListener(type: "abort", listener: () => void): void;
+}
+
+export interface ByteRequest {
+  url: string;
+  method: "GET" | "POST";
+  headers: Readonly<Record<string, string>>;
+  body?: Uint8Array;
+  signal: AbortSignalLike;
+}
+
+export interface ByteReader {
+  read(): Promise<{ done: boolean; value?: Uint8Array }>;
+  cancel(reason?: unknown): Promise<void>;
+}
+
+export interface ByteResponse {
+  status: number;
+  headers: readonly (readonly [string, string])[];
+  /** The final URL. It must equal the request URL. */
+  url: string;
+  body: { getReader(): ByteReader } | null;
+}
+
+/** Sends one request. It must not follow redirects. */
+export type ByteFetch = (request: ByteRequest) => Promise<ByteResponse>;
+
+export interface ChannelRequest {
+  /** Origin-relative path, such as `/v1/chat/completions`. */
+  path: string;
+  method: "GET" | "POST";
+  headers: Readonly<Record<string, string>>;
+  /** Sealed to the attested key when non-empty. Absent or empty, the request and its response are plaintext. */
+  body?: Uint8Array;
+  signal: AbortSignalLike;
+}
+
+export interface Channel {
+  readonly origin: string;
+  readonly evidence: PinnedRouterEvidence;
+  /** Milliseconds since the epoch. Requests at or after it fail with `expired`. */
+  readonly expiresAt: number;
+  request(request: ChannelRequest): Promise<ByteResponse>;
+}
+
+export interface ChannelOptions {
+  origin: string;
+  evidence: PinnedRouterEvidence;
+  expiresAt: number;
+  publicKey: Uint8Array;
+  fetch: ByteFetch;
+  randomBytes: (n: number) => Uint8Array;
+  now: () => number;
+}
+
+const PATH = /^\/(?!\/)[^\\#\s\x00-\x1f\x7f-\uffff]*$/;
+const MAX_PROBLEM = 64 * 1024;
+
+export function openChannel(options: ChannelOptions): Channel {
+  return {
+    origin: options.origin,
+    evidence: options.evidence,
+    expiresAt: options.expiresAt,
+    request: (request) => send(options, request),
+  };
+}
+
+async function send(options: ChannelOptions, request: ChannelRequest): Promise<ByteResponse> {
+  if (options.now() >= options.expiresAt) throw new ChannelError("expired", "the attested channel has expired", null);
+  if (!PATH.test(request.path)) throw new ChannelError("cross-origin", "the path is not on the attested origin", null);
+  const headers: Record<string, string> = {};
+  for (const [name, value] of Object.entries(request.headers)) {
+    const lower = name.toLowerCase();
+    if (lower.startsWith("ehbp-")) throw new ChannelError("invalid-input", `${name} is set by the SDK`, null);
+    if (lower !== "content-length") headers[name] = value;
+  }
+  const url = options.origin + request.path;
+  const plaintext = request.body;
+  if (plaintext === undefined || plaintext.length === 0) {
+    const response = await options.fetch({ url, method: request.method, headers, signal: request.signal });
+    await refuseRedirect(response, url);
+    return response;
+  }
+  const sealed = sealRequest(options.publicKey, plaintext, options.randomBytes(32));
+  headers[ENCAPSULATED_KEY] = hex(sealed.encapsulatedKey);
+  const response = await options.fetch({ url, method: request.method, headers, body: sealed.body, signal: request.signal });
+  await refuseRedirect(response, url);
+  const nonces = response.headers.filter(([name]) => name.toLowerCase() === RESPONSE_NONCE);
+  if (nonces.length === 0) {
+    if (response.status === 422 && (await isKeyConfigProblem(response))) {
+      throw new ChannelError("key-config", "the router could not open the request with the attested key", 422);
+    }
+    await discard(response);
+    throw new ChannelError("unencrypted", `the router answered ${response.status} without encryption`, response.status);
+  }
+  const nonce = nonces.length === 1 ? nonces[0]![1] : "";
+  if (!/^[0-9a-f]{64}$/.test(nonce)) {
+    await discard(response);
+    throw new ChannelError("malformed", "the response nonce is not one 32-byte hex value", response.status);
+  }
+  if (response.body === null) throw new ChannelError("truncated", "the encrypted response has no body", response.status);
+  const opener = responseOpener(sealed.responseSecret, sealed.encapsulatedKey, fromHex(nonce));
+  const reader = response.body.getReader();
+  const first = await firstFrame(reader, opener, response.status);
+  return {
+    status: response.status,
+    headers: response.headers.filter(([name]) => name.toLowerCase() !== "content-length"),
+    url: response.url,
+    body: decrypted(reader, opener, first),
+  };
+}
+
+async function refuseRedirect(response: ByteResponse, url: string): Promise<void> {
+  const status = response.status;
+  if (status >= 200 && (status < 300 || status >= 400) && response.url === url) return;
+  await discard(response);
+  throw new ChannelError("redirect", "the router answered with a redirect", status);
+}
+
+/** EHBP: a client exposes an encrypted response only after a frame of it authenticates. */
+async function firstFrame(reader: ByteReader, opener: FrameOpener, status: number): Promise<Uint8Array[]> {
+  const out: Uint8Array[] = [];
+  while (opener.opened === 0) {
+    const next = await reader.read();
+    if (next.done) throw new ChannelError("truncated", "the encrypted response ended before a frame authenticated", status);
+    try {
+      out.push(...opener.push(next.value ?? new Uint8Array(0)));
+    } catch (error) {
+      await reader.cancel(error).catch(() => undefined);
+      throw error;
+    }
+  }
+  return out.filter((chunk) => chunk.length > 0);
+}
+
+function decrypted(source: ByteReader, opener: FrameOpener, buffered: Uint8Array[]): { getReader(): ByteReader } {
+  let taken = false;
+  return {
+    getReader() {
+      if (taken) throw new TypeError("the response body is already being read");
+      taken = true;
+      const queue = buffered;
+      let ended = false;
+      let failure: unknown;
+      return {
+        async read() {
+          for (;;) {
+            if (failure !== undefined) throw failure;
+            const value = queue.shift();
+            if (value !== undefined) return { done: false, value };
+            if (opener.error !== undefined) {
+              failure = opener.error;
+              await source.cancel(failure).catch(() => undefined);
+              continue;
+            }
+            if (ended) return { done: true };
+            const next = await source.read();
+            try {
+              if (next.done) {
+                opener.end();
+                ended = true;
+              } else if (next.value !== undefined) {
+                for (const chunk of opener.push(next.value)) if (chunk.length > 0) queue.push(chunk);
+              }
+            } catch (error) {
+              failure = error;
+              await source.cancel(error).catch(() => undefined);
+            }
+          }
+        },
+        cancel(reason?: unknown) {
+          return source.cancel(reason);
+        },
+      };
+    },
+  };
+}
+
+async function isKeyConfigProblem(response: ByteResponse): Promise<boolean> {
+  const type = response.headers.find(([name]) => name.toLowerCase() === "content-type")?.[1];
+  if (type?.split(";")[0]?.trim().toLowerCase() !== "application/problem+json" || response.body === null) {
+    await discard(response);
+    return false;
+  }
+  const reader = response.body.getReader();
+  let text = "";
+  for (;;) {
+    const next = await reader.read();
+    if (next.done) break;
+    // Latin-1 keeps the JSON structure intact for any UTF-8 body, and the type compared is ASCII.
+    for (const byte of next.value ?? []) text += String.fromCharCode(byte);
+    if (text.length > MAX_PROBLEM) {
+      await reader.cancel().catch(() => undefined);
+      return false;
+    }
+  }
+  try {
+    const problem: unknown = JSON.parse(text);
+    return typeof problem === "object" && problem !== null && "type" in problem && problem.type === KEY_CONFIG_PROBLEM;
+  } catch {
+    return false;
+  }
+}
+
+async function discard(response: ByteResponse): Promise<void> {
+  await response.body?.getReader().cancel().catch(() => undefined);
+}

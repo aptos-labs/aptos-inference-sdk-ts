@@ -3,12 +3,11 @@ import { x25519 } from "@noble/curves/ed25519.js";
 import { expand, extract } from "@noble/hashes/hkdf.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 
+import { concat } from "./bytes.js";
 import { ChannelError, KeyConfigError } from "./errors.js";
 
 export const ENCAPSULATED_KEY = "ehbp-encapsulated-key";
 export const RESPONSE_NONCE = "ehbp-response-nonce";
-export const USAGE_REQUEST = "x-tinfoil-request-usage-metrics";
-export const USAGE_RESPONSE = "x-tinfoil-usage-metrics";
 export const KEYS_PATH = "/.well-known/hpke-keys";
 /** RFC 9457 problem type of the plaintext 422 a server sends when it cannot open a request. */
 export const KEY_CONFIG_PROBLEM = "urn:ietf:params:ehbp:error:key-config";
@@ -93,8 +92,9 @@ export function responseOpener(responseSecret: Uint8Array, encapsulatedKey: Uint
 }
 
 /**
- * Opens length-prefixed AES-256-GCM frames as bytes arrive, in any split. After a failure it releases
- * nothing more: every later call throws the same error.
+ * Opens length-prefixed AES-256-GCM frames as bytes arrive, in any split. A failure is raised after the
+ * frames that authenticated before it are returned, and then on every later call. Nothing after a failed
+ * frame is released.
  */
 export class FrameOpener {
   private pending: Uint8Array = EMPTY;
@@ -111,29 +111,41 @@ export class FrameOpener {
     return this.sequence;
   }
 
+  /** The failure that stopped this body, if any. */
+  get error(): ChannelError | undefined {
+    return this.failure;
+  }
+
   push(chunk: Uint8Array): Uint8Array[] {
     if (this.failure !== undefined) throw this.failure;
     this.pending = this.pending.length === 0 ? chunk : concat([this.pending, chunk]);
     const out: Uint8Array[] = [];
     let offset = 0;
-    while (this.pending.length - offset >= 4) {
+    while (this.failure === undefined && this.pending.length - offset >= 4) {
       const length = uint32(this.pending, offset);
       if (length === 0) {
         offset += 4;
         continue;
       }
-      if (length > MAX_FRAME) this.fail("malformed", "encrypted frame exceeds 64 MiB");
+      if (length > MAX_FRAME) {
+        this.failure = new ChannelError("malformed", "encrypted frame exceeds 64 MiB", null);
+        break;
+      }
       if (this.pending.length - offset - 4 < length) break;
       const ciphertext = this.pending.subarray(offset + 4, offset + 4 + length);
-      let plaintext: Uint8Array;
       try {
-        plaintext = gcm(this.key, nonceFor(this.baseNonce, this.sequence)).decrypt(ciphertext);
+        out.push(gcm(this.key, nonceFor(this.baseNonce, this.sequence)).decrypt(ciphertext));
       } catch {
-        this.fail("authentication", "encrypted frame failed authentication");
+        this.failure = new ChannelError("authentication", "encrypted frame failed authentication", null);
+        break;
       }
-      out.push(plaintext);
       this.sequence += 1;
       offset += 4 + length;
+    }
+    if (this.failure !== undefined) {
+      this.pending = EMPTY;
+      if (out.length === 0) throw this.failure;
+      return out;
     }
     this.pending = this.pending.slice(offset);
     return out;
@@ -142,13 +154,10 @@ export class FrameOpener {
   /** The body ended. Throws if it ended inside a frame. */
   end(): void {
     if (this.failure !== undefined) throw this.failure;
-    if (this.pending.length !== 0) this.fail("truncated", "encrypted body ended inside a frame");
-  }
-
-  private fail(code: "malformed" | "authentication" | "truncated", detail: string): never {
-    this.pending = EMPTY;
-    this.failure = new ChannelError(code, detail, null);
-    throw this.failure;
+    if (this.pending.length !== 0) {
+      this.failure = new ChannelError("truncated", "encrypted body ended inside a frame", null);
+      throw this.failure;
+    }
   }
 }
 
@@ -219,17 +228,4 @@ function uint16(bytes: Uint8Array, offset: number): number {
 
 function uint32(bytes: Uint8Array, offset: number): number {
   return ((bytes[offset]! << 24) | (bytes[offset + 1]! << 16) | (bytes[offset + 2]! << 8) | bytes[offset + 3]!) >>> 0;
-}
-
-export function concat(parts: readonly Uint8Array[]): Uint8Array {
-  if (parts.length === 1) return parts[0]!;
-  let length = 0;
-  for (const part of parts) length += part.length;
-  const out = new Uint8Array(length);
-  let offset = 0;
-  for (const part of parts) {
-    out.set(part, offset);
-    offset += part.length;
-  }
-  return out;
 }

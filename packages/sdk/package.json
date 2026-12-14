@@ -28,12 +28,20 @@
       "browser": "./dist/index.browser.js",
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./react-native": {
+      "types": "./dist/react-native.d.ts",
+      "default": "./dist/react-native.js"
+    },
+    "./ehbp": {
+      "types": "./dist/ehbp.d.ts",
+      "default": "./dist/ehbp.js"
     }
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "prepack": "pnpm build",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.portable.json",
     "test": "vitest run"
   },
   "dependencies": {
@@ -49,6 +57,7 @@
   },
   "devDependencies": {
     "@types/node": "24.10.1",
+    "esbuild": "0.28.2",
     "typescript": "5.9.3",
     "vitest": "5.1.0"
   }
