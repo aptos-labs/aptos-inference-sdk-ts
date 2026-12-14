@@ -122,19 +122,29 @@ export function utf8(bytes: Uint8Array, what: string): string {
 }
 
 const BASE64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-const BASE64_INDEX = new Map(Array.from(BASE64, (char, index) => [char, index]));
+const BASE64_INDEX = new Int8Array(128).fill(-1);
+for (let i = 0; i < BASE64.length; i += 1) BASE64_INDEX[BASE64.charCodeAt(i)] = i;
 
 export function encodeBase64(bytes: Uint8Array): string {
-  let out = "";
+  const parts: string[] = [];
+  const codes: number[] = [];
   for (let i = 0; i < bytes.length; i += 3) {
     const a = bytes[i]!;
     const b = bytes[i + 1];
     const c = bytes[i + 2];
-    out += BASE64[a >> 2]! + BASE64[((a & 0x03) << 4) | ((b ?? 0) >> 4)]!;
-    out += b === undefined ? "=" : BASE64[((b & 0x0f) << 2) | ((c ?? 0) >> 6)]!;
-    out += c === undefined ? "=" : BASE64[c & 0x3f]!;
+    codes.push(
+      BASE64.charCodeAt(a >> 2),
+      BASE64.charCodeAt(((a & 0x03) << 4) | ((b ?? 0) >> 4)),
+      b === undefined ? 61 : BASE64.charCodeAt(((b & 0x0f) << 2) | ((c ?? 0) >> 6)),
+      c === undefined ? 61 : BASE64.charCodeAt(c & 0x3f),
+    );
+    if (codes.length >= 8192) {
+      parts.push(String.fromCharCode(...codes));
+      codes.length = 0;
+    }
   }
-  return out;
+  parts.push(String.fromCharCode(...codes));
+  return parts.join("");
 }
 
 /** Standard base64 with padding, rejecting every non-canonical encoding. */
@@ -146,8 +156,8 @@ export function decodeCanonicalBase64(value: string, what: string): Uint8Array {
   const out = new Uint8Array((value.length / 4) * 3 - padding);
   let offset = 0;
   for (let i = 0; i < value.length; i += 4) {
-    const quad = [0, 1, 2, 3].map((k) => BASE64_INDEX.get(value[i + k]!) ?? 0);
-    const bits = (quad[0]! << 18) | (quad[1]! << 12) | (quad[2]! << 6) | quad[3]!;
+    let bits = 0;
+    for (let k = 0; k < 4; k += 1) bits = (bits << 6) | Math.max(0, BASE64_INDEX[value.charCodeAt(i + k)]!);
     for (const shift of [16, 8, 0]) {
       if (offset < out.length) out[offset++] = (bits >> shift) & 0xff;
     }
