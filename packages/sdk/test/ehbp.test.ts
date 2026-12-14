@@ -8,14 +8,13 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { KeyConfigError, OriginError, RedirectRefusedError } from "../src/errors.js";
 import {
   acceptRequest,
-  decryptResponseStream,
   openResponse,
   parseKeyConfig,
   sealChunks,
   sealRequest,
   sealResponse,
 } from "../src/ehbp.js";
-import { createTestClient, usageMetrics } from "../src/secure-client.js";
+import { createTestClient, decryptResponseStream, usageMetrics } from "../src/secure-client.js";
 import { selfSigned } from "./certificate.js";
 
 const pair = generateKeyPairSync("x25519");
@@ -209,7 +208,7 @@ describe("EHBP framing", () => {
   });
 
   it("round-trips a request and a multi-frame response", () => {
-    const sealed = sealChunks(publicKey, [Buffer.from("hello "), Buffer.from("world")]);
+    const sealed = sealChunks(publicKey, [Buffer.from("hello "), Buffer.from("world")], randomBytes(32));
     const accepted = acceptRequest(secretKey, sealed.encapsulatedKey, sealed.body);
     expect(Buffer.from(accepted.plaintext).toString()).toBe("hello world");
     const nonce = randomBytes(32);
@@ -218,7 +217,7 @@ describe("EHBP framing", () => {
   });
 
   it("decrypts a response split across reads", async () => {
-    const sealed = sealRequest(publicKey, Buffer.from("ping"));
+    const sealed = sealRequest(publicKey, Buffer.from("ping"), randomBytes(32));
     const accepted = acceptRequest(secretKey, sealed.encapsulatedKey, sealed.body);
     const nonce = randomBytes(32);
     const response = sealResponse(accepted.responseSecret, sealed.encapsulatedKey, nonce, [Buffer.from("aa"), Buffer.from("bbb")]);
@@ -234,10 +233,10 @@ describe("EHBP framing", () => {
   });
 
   it("rejects a truncated response and a foreign key", () => {
-    const sealed = sealRequest(publicKey, Buffer.from("ping"));
+    const sealed = sealRequest(publicKey, Buffer.from("ping"), randomBytes(32));
     expect(() => openResponse(sealed.responseSecret, sealed.encapsulatedKey, randomBytes(32), sealed.body.subarray(0, 6))).toThrow(KeyConfigError);
     const other = generateKeyPairSync("x25519").publicKey.export({ type: "spki", format: "der" }).subarray(-32);
-    const foreign = sealRequest(other, Buffer.from("ping"));
+    const foreign = sealRequest(other, Buffer.from("ping"), randomBytes(32));
     expect(() => acceptRequest(secretKey, foreign.encapsulatedKey, foreign.body)).toThrow(KeyConfigError);
   });
 

@@ -7,8 +7,8 @@ import { Agent, request as undiciRequest, type Dispatcher } from "undici";
 
 import { injectCacheSecret, resolveCacheSecret } from "./cache-secret.js";
 import {
-  decryptResponseStream,
   parseKeyConfig,
+  responseOpener,
   sealRequest,
   ENCAPSULATED_KEY,
   KEYS_PATH,
@@ -292,7 +292,7 @@ export class SecureClient {
     const headers = new Headers(init.headers);
     headers.delete(ENCAPSULATED_KEY);
     const plaintext = await bodyBytes(init.body);
-    const sealed = plaintext !== null && plaintext.byteLength > 0 ? sealRequest(session.hpkePublicKey, plaintext) : undefined;
+    const sealed = plaintext !== null && plaintext.byteLength > 0 ? sealRequest(session.hpkePublicKey, plaintext, randomBytes(32)) : undefined;
     if (sealed !== undefined) headers.set(ENCAPSULATED_KEY, Buffer.from(sealed.encapsulatedKey).toString("hex"));
     const result = await undiciRequest(url, {
       method: init.method ?? "GET",
@@ -640,6 +640,22 @@ function nodeToWeb(body: Readable): ReadableStream<Uint8Array> {
       body.on("error", () => undefined);
       await iterator.return?.().catch(() => undefined);
       body.destroy();
+    },
+  });
+}
+
+export function decryptResponseStream(
+  responseSecret: Uint8Array,
+  encapsulatedKey: Uint8Array,
+  responseNonce: Uint8Array,
+): TransformStream<Uint8Array, Uint8Array> {
+  const opener = responseOpener(responseSecret, encapsulatedKey, responseNonce);
+  return new TransformStream({
+    transform(chunk, controller) {
+      for (const plaintext of opener.push(chunk)) controller.enqueue(plaintext);
+    },
+    flush() {
+      opener.end();
     },
   });
 }
