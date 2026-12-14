@@ -1,5 +1,12 @@
 # @aptos-labs/inference-proxy
 
+## 0.1.1
+
+### Patch Changes
+
+- Updated dependencies [b1ad34b]
+  - @aptos-labs/inference-sdk@0.5.0
+
 ## 0.1.0
 
 ### Minor Changes
