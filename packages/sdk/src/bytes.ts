@@ -9,8 +9,7 @@ export function hex(bytes: Uint8Array): string {
   return out;
 }
 
-/** Decodes hex the caller has already checked: even length, [0-9a-fA-F]. */
-export function fromHex(value: string): Uint8Array {
+export function fromCheckedHex(value: string): Uint8Array {
   const out = new Uint8Array(value.length / 2);
   for (let i = 0; i < out.length; i += 1) out[i] = Number.parseInt(value.slice(i * 2, i * 2 + 2), 16);
   return out;
@@ -38,7 +37,6 @@ export function encodeBase64(bytes: Uint8Array): string {
   return parts.join("");
 }
 
-/** Canonical padded base64, or undefined. */
 export function decodeBase64(value: string): Uint8Array | undefined {
   if (value.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(value)) return undefined;
   const padding = value.endsWith("==") ? 2 : value.endsWith("=") ? 1 : 0;

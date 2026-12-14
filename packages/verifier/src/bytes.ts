@@ -10,8 +10,7 @@ export function hex(data: Uint8Array): string {
   return out;
 }
 
-/** Decodes hex the caller has already checked: even length, [0-9a-fA-F]. */
-export function fromHex(value: string): Uint8Array {
+export function fromCheckedHex(value: string): Uint8Array {
   const out = new Uint8Array(value.length / 2);
   for (let i = 0; i < out.length; i += 1) out[i] = Number.parseInt(value.slice(i * 2, i * 2 + 2), 16);
   return out;
@@ -72,7 +71,6 @@ export function utf8Encode(text: string): Uint8Array {
   return Uint8Array.from(out);
 }
 
-/** Strict UTF-8 decoding: overlong forms, surrogates and truncated sequences fail. */
 export function utf8(bytes: Uint8Array, what: string): string {
   let out = "";
   let chunk: number[] = [];
@@ -147,7 +145,6 @@ export function encodeBase64(bytes: Uint8Array): string {
   return parts.join("");
 }
 
-/** Standard base64 with padding, rejecting every non-canonical encoding. */
 export function decodeCanonicalBase64(value: string, what: string): Uint8Array {
   if (value.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(value)) {
     fail("encoding", `${what} is not canonical base64`);
@@ -170,5 +167,5 @@ export function decodeLowerHex(value: string, what: string, bytes: number): Uint
   if (value.length !== bytes * 2 || !/^[0-9a-f]+$/.test(value)) {
     fail("encoding", `${what} is not ${bytes} bytes of lowercase hex`);
   }
-  return fromHex(value);
+  return fromCheckedHex(value);
 }

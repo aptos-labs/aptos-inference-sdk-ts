@@ -1,11 +1,9 @@
 import type { ByteFetch, ByteReader, ByteRequest, ByteResponse } from "../src/react-native.js";
 
 export interface FakeResponse extends ByteResponse {
-  /** True once the SDK cancelled the body or read it to the end. */
   settled(): boolean;
 }
 
-/** A response whose body arrives in the given chunks. Like a ReadableStream, it hands out one reader. */
 export function respond(
   url: string,
   status: number,
@@ -43,7 +41,6 @@ export function respond(
   };
 }
 
-/** Splits bytes into chunks of `size`. */
 export function split(bytes: Uint8Array, size: number): Uint8Array[] {
   const out: Uint8Array[] = [];
   for (let i = 0; i < bytes.length; i += size) out.push(bytes.subarray(i, i + size));
@@ -72,7 +69,6 @@ export async function readBody(response: ByteResponse): Promise<Uint8Array> {
 
 export type Handler = (request: ByteRequest) => ByteResponse | Promise<ByteResponse>;
 
-/** A fetch that records each request and answers with `handler`. */
 export function fakeFetch(handler: Handler): ByteFetch & { requests: ByteRequest[] } {
   const requests: ByteRequest[] = [];
   const fetch = async (request: ByteRequest) => {

@@ -1,6 +1,6 @@
 import type { PinnedRouterEvidence } from "@aptos-labs/inference-verifier";
 
-import { fromHex, hex } from "./bytes.js";
+import { fromCheckedHex, hex } from "./bytes.js";
 import { ENCAPSULATED_KEY, KEY_CONFIG_PROBLEM, RESPONSE_NONCE, responseOpener, sealRequest, type FrameOpener } from "./ehbp.js";
 import { ChannelError } from "./errors.js";
 
@@ -97,10 +97,14 @@ async function send(options: ChannelOptions, request: ChannelRequest): Promise<B
   await refuseRedirect(response, url);
   const nonces = response.headers.filter(([name]) => name.toLowerCase() === RESPONSE_NONCE);
   if (nonces.length === 0) {
-    if (response.status === 422 && (await isKeyConfigProblem(response))) {
-      throw new ChannelError("key-config", "the router could not open the request with the attested key", 422);
+    if (response.status === 422) {
+      const problem = await consumeProblemAsLatin1(response);
+      if (problem !== undefined && isKeyConfigProblem(problem)) {
+        throw new ChannelError("key-config", "the router could not open the request with the attested key", 422);
+      }
+    } else {
+      await discard(response);
     }
-    if (response.status !== 422) await discard(response);
     throw new ChannelError("unencrypted", `the router answered ${response.status} without encryption`, response.status);
   }
   const nonce = nonces.length === 1 ? nonces[0]![1] : "";
@@ -109,9 +113,9 @@ async function send(options: ChannelOptions, request: ChannelRequest): Promise<B
     throw new ChannelError("malformed", "the response nonce is not one 32-byte hex value", response.status);
   }
   if (response.body === null) throw new ChannelError("truncated", "the encrypted response has no body", response.status);
-  const opener = responseOpener(sealed.responseSecret, sealed.encapsulatedKey, fromHex(nonce));
+  const opener = responseOpener(sealed.responseSecret, sealed.encapsulatedKey, fromCheckedHex(nonce), response.status);
   const reader = response.body.getReader();
-  const first = await firstFrame(reader, opener, response.status);
+  const first = await readUntilFirstFrameAuthenticates(reader, opener, response.status);
   return {
     status: response.status,
     headers: response.headers.filter(([name]) => name.toLowerCase() !== "content-length"),
@@ -127,8 +131,7 @@ async function refuseRedirect(response: ByteResponse, url: string): Promise<void
   throw new ChannelError("redirect", "the router answered with a redirect", status);
 }
 
-/** EHBP: a client exposes an encrypted response only after a frame of it authenticates. */
-async function firstFrame(reader: ByteReader, opener: FrameOpener, status: number): Promise<Uint8Array[]> {
+async function readUntilFirstFrameAuthenticates(reader: ByteReader, opener: FrameOpener, status: number): Promise<Uint8Array[]> {
   const out: Uint8Array[] = [];
   while (opener.opened === 0) {
     const next = await reader.read();
@@ -191,25 +194,26 @@ function decrypted(source: ByteReader, opener: FrameOpener, buffered: Uint8Array
   };
 }
 
-/** Reads or cancels the body either way. */
-async function isKeyConfigProblem(response: ByteResponse): Promise<boolean> {
+async function consumeProblemAsLatin1(response: ByteResponse): Promise<string | undefined> {
   const type = response.headers.find(([name]) => name.toLowerCase() === "content-type")?.[1];
   if (type?.split(";")[0]?.trim().toLowerCase() !== "application/problem+json" || response.body === null) {
     await discard(response);
-    return false;
+    return undefined;
   }
   const reader = response.body.getReader();
   let text = "";
   for (;;) {
     const next = await reader.read();
-    if (next.done) break;
-    // Latin-1 keeps the JSON structure intact for any UTF-8 body, and the type compared is ASCII.
+    if (next.done) return text;
     for (const byte of next.value ?? []) text += String.fromCharCode(byte);
     if (text.length > MAX_PROBLEM) {
       await reader.cancel().catch(() => undefined);
-      return false;
+      return undefined;
     }
   }
+}
+
+function isKeyConfigProblem(text: string): boolean {
   try {
     const problem: unknown = JSON.parse(text);
     return typeof problem === "object" && problem !== null && "type" in problem && problem.type === KEY_CONFIG_PROBLEM;

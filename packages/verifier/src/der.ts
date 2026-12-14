@@ -34,7 +34,6 @@ export function parseDer(bytes: Uint8Array, at = 0): Der {
   return { tag, start: at, header, end, value: bytes.subarray(at + header, end) };
 }
 
-/** The whole element, tag and length included. */
 export function encoded(parent: Uint8Array, der: Der): Uint8Array {
   return parent.subarray(der.start, der.end);
 }

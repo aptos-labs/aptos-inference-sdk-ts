@@ -86,9 +86,15 @@ export function openResponse(responseSecret: Uint8Array, encapsulatedKey: Uint8A
   return plaintext;
 }
 
-export function responseOpener(responseSecret: Uint8Array, encapsulatedKey: Uint8Array, responseNonce: Uint8Array): FrameOpener {
+/** `status` is the response status that frame failures carry. */
+export function responseOpener(
+  responseSecret: Uint8Array,
+  encapsulatedKey: Uint8Array,
+  responseNonce: Uint8Array,
+  status: number | null = null,
+): FrameOpener {
   const { key, nonce } = responseSchedule(responseSecret, encapsulatedKey, responseNonce);
-  return new FrameOpener(key, nonce);
+  return new FrameOpener(key, nonce, status);
 }
 
 /**
@@ -104,6 +110,7 @@ export class FrameOpener {
   constructor(
     private readonly key: Uint8Array,
     private readonly baseNonce: Uint8Array,
+    private readonly status: number | null = null,
   ) {}
 
   /** Frames authenticated so far. */
@@ -127,7 +134,7 @@ export class FrameOpener {
         continue;
       }
       if (length > MAX_FRAME) {
-        this.failure = new ChannelError("malformed", "encrypted frame exceeds 64 MiB", null);
+        this.failure = new ChannelError("malformed", "encrypted frame exceeds 64 MiB", this.status);
         break;
       }
       if (this.pending.length - offset - 4 < length) break;
@@ -135,7 +142,7 @@ export class FrameOpener {
       try {
         out.push(gcm(this.key, nonceFor(this.baseNonce, this.sequence)).decrypt(ciphertext));
       } catch {
-        this.failure = new ChannelError("authentication", "encrypted frame failed authentication", null);
+        this.failure = new ChannelError("authentication", "encrypted frame failed authentication", this.status);
         break;
       }
       this.sequence += 1;
@@ -154,7 +161,7 @@ export class FrameOpener {
   end(): void {
     if (this.failure !== undefined) throw this.failure;
     if (this.pending.length !== 0) {
-      this.failure = new ChannelError("truncated", "encrypted body ended inside a frame", null);
+      this.failure = new ChannelError("truncated", "encrypted body ended inside a frame", this.status);
       throw this.failure;
     }
   }

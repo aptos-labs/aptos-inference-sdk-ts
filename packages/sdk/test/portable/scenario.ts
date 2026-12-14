@@ -1,4 +1,3 @@
-// Bundled for a bare JavaScript realm: no Node, DOM or Web Crypto globals, only setTimeout.
 import { sealRequest, sealResponse } from "../../src/ehbp.js";
 import { attest, verifyRecording, type ByteRequest, type ByteResponse, type RouterPolicy, type StepEvent } from "../../src/react-native.js";
 

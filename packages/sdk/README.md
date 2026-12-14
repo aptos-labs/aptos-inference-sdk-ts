@@ -242,7 +242,7 @@ Every check also carries `recording`, a JSON-safe record of what arrived: the or
 - `channel.expiresAt` is the earlier of the collateral expiry and one hour after the attestation started, in milliseconds.
 - Errors that `fetch` or the body reader throw reach the caller unchanged.
 
-Other failures throw `ChannelError`, a `KeyConfigError` with a `code` and the response `status` when one arrived:
+Other failures throw `ChannelError`, a `KeyConfigError` with a `code` and a `status`. `status` is the status of the response the failure came from, or `null` when nothing was sent:
 
 | Code | Condition |
 | --- | --- |

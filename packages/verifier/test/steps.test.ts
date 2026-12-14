@@ -88,9 +88,9 @@ describe("verifyRouterSteps", () => {
     expect(run(policy({ editionFloor: 0 })).result?.editions.tcbInfo).toBe(20);
   });
 
-  it("rejects a malformed policy before reading the document", () => {
+  it("rejects a malformed policy in the document step", () => {
     const { steps, error } = run(policy({ releases: [{ tag: "upper", rtmr1: evidence.rtmrs[1].toUpperCase(), rtmr2: evidence.rtmrs[2] }] }));
-    expect(steps).toEqual([]);
+    expect(steps).toEqual(["document"]);
     expect(error?.category).toBe("policy");
     expect(error?.code).toBe("verification-failed");
   });

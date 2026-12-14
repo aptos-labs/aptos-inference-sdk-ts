@@ -7,7 +7,7 @@ import {
   type VerificationCategory,
 } from "@aptos-labs/inference-verifier";
 
-import { decodeBase64, encodeBase64, fromHex, hex } from "./bytes.js";
+import { decodeBase64, encodeBase64, fromCheckedHex, hex } from "./bytes.js";
 import { openChannel, type AbortSignalLike, type ByteFetch, type ByteReader, type ByteResponse, type Channel } from "./channel.js";
 import { KEYS_PATH, parseKeyConfig } from "./ehbp.js";
 
@@ -293,7 +293,7 @@ function parseRecording(recording: Recording): { nonce: Uint8Array; document: Ui
     return decoded ?? invalid(name);
   };
   return {
-    nonce: fromHex(recording.nonce),
+    nonce: fromCheckedHex(recording.nonce),
     document: bytes(recording.document, "document"),
     keyConfig: bytes(recording.keyConfig, "keyConfig"),
   };

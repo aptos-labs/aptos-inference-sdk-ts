@@ -4,7 +4,7 @@ import { fail } from "./error.js";
 import { assertJson } from "./json.js";
 import { TRUSTED_ROOT } from "./trusted-root.js";
 import {
-  issuedBy,
+  meetsIssuerConstraints,
   keyUsageBits,
   parseCertificate,
   parsePublicKey,
@@ -182,7 +182,7 @@ function verifyFulcio(leaf: Certificate, root: TrustRoot): Identity {
     if ((start !== undefined && leaf.notBefore < start) || (end !== undefined && leaf.notBefore > end)) continue;
     const certs = authorityCertificates(authority);
     for (const issuer of certs) {
-      if (signedBy(leaf, issuer) && issuedBy(leaf, issuer)) {
+      if (signedBy(leaf, issuer) && meetsIssuerConstraints(leaf, issuer)) {
         verifyAuthority(certs, issuer);
         matched = true;
       }

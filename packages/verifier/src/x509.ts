@@ -6,7 +6,6 @@ import { fail, type VerificationCategory } from "./error.js";
 
 export interface EcPublicKey {
   curve: "p256" | "p384";
-  /** SEC1 point. */
   point: Uint8Array;
 }
 
@@ -15,7 +14,6 @@ export interface Certificate {
   tbs: Uint8Array;
   signatureAlgorithm: string;
   signature: Uint8Array;
-  /** Lowercase hex without leading zeros. */
   serial: string;
   issuer: Uint8Array;
   subject: Uint8Array;
@@ -58,7 +56,6 @@ export function verifyEcdsa(key: EcPublicKey, digest: Uint8Array, signature: Uin
   }
 }
 
-/** Verifies an X.509 signature (certificate or CRL) made with `algorithm` over `signed`. */
 export function verifySigned(key: EcPublicKey, algorithm: string, signed: Uint8Array, signature: Uint8Array): boolean {
   const digest = DIGESTS[algorithm];
   return digest !== undefined && verifyEcdsa(key, digest(signed), signature, "der");
@@ -120,7 +117,6 @@ export function parseCertificate(raw: Uint8Array, category: VerificationCategory
   };
 }
 
-/** PEM blocks of `CERTIFICATE` type, decoded. Text outside the blocks is limited to whitespace and NUL. */
 export function pemCertificates(text: string, category: VerificationCategory): Certificate[] {
   const pattern = /-----BEGIN CERTIFICATE-----([\s\S]+?)-----END CERTIFICATE-----/g;
   const blocks = [...text.matchAll(pattern)];
@@ -133,8 +129,7 @@ export function signedBy(cert: Certificate, issuer: Certificate): boolean {
   return verifySigned(issuer.publicKey, cert.signatureAlgorithm, cert.tbs, cert.signature);
 }
 
-/** OpenSSL's X509_check_issued: names chain, key identifiers agree, and the issuer may sign certificates. */
-export function issuedBy(cert: Certificate, issuer: Certificate): boolean {
+export function meetsIssuerConstraints(cert: Certificate, issuer: Certificate): boolean {
   if (!equalBytes(cert.issuer, issuer.subject)) return false;
   const authority = cert.extensions.get(AUTHORITY_KEY_ID);
   const subjectKey = issuer.extensions.get(SUBJECT_KEY_ID);

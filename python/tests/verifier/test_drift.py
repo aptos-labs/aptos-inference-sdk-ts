@@ -19,7 +19,9 @@ def test_trusted_root_matches_trusted_root_ts() -> None:
     source = (TS_SOURCE / "trusted-root.ts").read_text("utf-8")
     match = re.search(r"export const TRUSTED_ROOT = (\{.*\});\n", source, re.DOTALL)
     assert match is not None
-    assert json.loads(match.group(1)) == json.loads((PY_SOURCE / "trusted_root.json").read_text("utf-8"))
+    assert json.loads(match.group(1)) == json.loads(
+        (PY_SOURCE / "trusted_root.json").read_text("utf-8")
+    )
 
 
 def test_intel_root_matches_intel_root_ts() -> None:
@@ -36,7 +38,7 @@ def _ts_constant(source: str, name: str) -> str:
 
 
 def _ts_hex(expression: str) -> bytes:
-    match = re.fullmatch(r'fromHex\("([0-9a-f]+)"\)', expression.strip())
+    match = re.fullmatch(r'fromCheckedHex\("([0-9a-f]+)"\)', expression.strip())
     assert match is not None, expression
     return bytes.fromhex(match.group(1))
 

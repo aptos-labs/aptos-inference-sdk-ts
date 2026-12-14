@@ -16,7 +16,6 @@ import { verifyCode, verifyHardware, type SigstoreRoots } from "./sigstore.js";
 const HARDWARE_REPO = "tinfoilsh/hardware-measurements";
 const PROFILES = ["small_0d_v011"];
 
-/** The stages of a verification, in order. A failure belongs to the last stage yielded. */
 export const VERIFICATION_STEPS = ["document", "signatures", "collateral", "tdFields", "measurements"] as const;
 export type VerificationStep = (typeof VERIFICATION_STEPS)[number];
 
@@ -68,6 +67,7 @@ export function* verifyRouterSteps(
   nowSecs: number,
   options: VerifyOptions = {},
 ): Generator<VerificationStep, PinnedRouterEvidence, void> {
+  yield "document";
   checkPolicy(policy);
   const { evidence, matched } = yield* stages(
     bytes,
@@ -90,7 +90,6 @@ function* stages<M>(
   nowSecs: number,
   options: VerifyOptions,
 ): Generator<VerificationStep, { evidence: RouterEvidence; matched: M }, void> {
-  yield "document";
   if (!isValidRepo(repo)) fail("policy", "trusted repository must be owner/name");
   const document = checkDocument(bytes, nonce);
   if (document.cpuFormat !== TDX_QUOTE_V1) fail("policy", "expected a TDX quote");

@@ -1,12 +1,12 @@
-import { equalBytes, fromHex, hex, zero } from "./bytes.js";
+import { equalBytes, fromCheckedHex, hex, zero } from "./bytes.js";
 import { fail } from "./error.js";
 import type { TdReport } from "./quote.js";
 
 export const MINIMUM_EVAL = 19;
 const MINIMUM_SVN = [3, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-const TD_ATTRIBUTES = fromHex("0000001000000000");
-const XFAM = fromHex("e702060000000000");
-const INTEL_VENDOR = fromHex("939a7233f79c4ca9940a0db3957f0607");
+const TD_ATTRIBUTES = fromCheckedHex("0000001000000000");
+const XFAM = fromCheckedHex("e702060000000000");
+const INTEL_VENDOR = fromCheckedHex("939a7233f79c4ca9940a0db3957f0607");
 const MRSEAMS = new Set([
   "476a2997c62bccc78370913d0a80b956e3721b24272bc66c4d6307ced4be2865c40e26afac75f12df3425b03eb59ea7c",
   "7bf063280e94fb051f5dd7b1fc59ce9aac42bb961df8d44b709c9b0ff87a7b4df648657ba6d1189589feab1d5a3c9a9d",

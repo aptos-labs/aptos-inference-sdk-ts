@@ -15,7 +15,6 @@ const origin = "https://router.example";
 const chat = `${origin}/v1/chat/completions`;
 const prompt = new TextEncoder().encode('{"model":"m","messages":[]}');
 
-/** Opens the sealed request like the router would and answers with `frames`, optionally altered. */
 function encrypted(status: number, frames: Uint8Array[], alter: (body: Uint8Array) => Uint8Array[] = (body) => split(body, 1), headers: [string, string][] = []): Handler {
   return (request: ByteRequest) => {
     const encapsulatedKey = Buffer.from(request.headers["ehbp-encapsulated-key"]!, "hex");
@@ -151,7 +150,7 @@ describe("channel.request", () => {
     const reader = response.body!.getReader();
     expect(new TextDecoder().decode((await reader.read()).value)).toBe("first");
     const error = await failure(reader.read());
-    expect(error.code).toBe("authentication");
+    expect(error).toMatchObject({ code: "authentication", status: 200 });
     await expect(reader.read()).rejects.toBe(error);
   });
 
@@ -173,14 +172,17 @@ describe("channel.request", () => {
     const reader = response.body!.getReader();
     expect(new TextDecoder().decode((await reader.read()).value)).toBe("first");
     const error = await failure(reader.read());
-    expect(error.code).toBe("truncated");
+    expect(error).toMatchObject({ code: "truncated", status: 200 });
     await expect(reader.read()).rejects.toBe(error);
   });
 
   it("does not expose an encrypted response before a frame authenticates", async () => {
     expect(await failure(channel(encrypted(200, [], () => [])).opened.request(post()))).toMatchObject({ code: "truncated", status: 200 });
     const garbage = (body: Uint8Array) => [Uint8Array.from([0, 0, 0, 17, ...new Uint8Array(17)]), body];
-    expect(await failure(channel(encrypted(200, [text("x")], garbage)).opened.request(post()))).toMatchObject({ code: "authentication" });
+    expect(await failure(channel(encrypted(200, [text("x")], garbage)).opened.request(post()))).toMatchObject({ code: "authentication", status: 200 });
+    expect(await failure(channel(encrypted(502, [text("x")], garbage)).opened.request(post()))).toMatchObject({ code: "authentication", status: 502 });
+    const oversized = () => [Uint8Array.of(0x7f, 0xff, 0xff, 0xff)];
+    expect(await failure(channel(encrypted(200, [text("x")], oversized)).opened.request(post()))).toMatchObject({ code: "malformed", status: 200 });
   });
 
   it("rejects a malformed or repeated response nonce", async () => {

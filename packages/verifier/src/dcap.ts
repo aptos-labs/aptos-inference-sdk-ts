@@ -1,4 +1,4 @@
-import { concat, decodeCanonicalBase64, equalBytes, fromHex, hex, readU16BE, readU32LE, sha256, utf8, utf8Encode, zero } from "./bytes.js";
+import { concat, decodeCanonicalBase64, equalBytes, fromCheckedHex, hex, readU16BE, readU32LE, sha256, utf8, utf8Encode, zero } from "./bytes.js";
 import { childByOid, encodeOid, parseDer, sequence, unwrapOctet } from "./der.js";
 import type { CollateralEntry } from "./document.js";
 import { INTEL_PCS_V1 } from "./document.js";
@@ -7,7 +7,7 @@ import { INTEL_SGX_ROOT_CA_DER } from "./intel-root.js";
 import { assertJson, rawObjectMember } from "./json.js";
 import { parseQuote, type ParsedQuote, type QeReport, type TdReport } from "./quote.js";
 import {
-  issuedBy,
+  meetsIssuerConstraints,
   parseCertificate,
   parseCrl,
   pemCertificates,
@@ -18,7 +18,6 @@ import {
   type Certificate,
 } from "./x509.js";
 
-/** The quote, signed by an unrevoked PCK certificate that chains to the Intel root. */
 export interface SignedQuote {
   quote: ParsedQuote;
   pck: Certificate;
@@ -90,7 +89,7 @@ interface Pcs {
   rootCrl: Uint8Array;
 }
 
-const INTEL_VENDOR = fromHex("939a7233f79c4ca9940a0db3957f0607");
+const INTEL_VENDOR = fromCheckedHex("939a7233f79c4ca9940a0db3957f0607");
 const SGX_EXTENSION = encodeOid("1.2.840.113741.1.13.1");
 
 export function verifySignatures(
@@ -263,7 +262,7 @@ export function checkChain(certs: Certificate[], root: Certificate, now: number,
   for (let i = 0; i < chain.length; i += 1) {
     const cert = chain[i]!;
     const issuer = anchors[i + 1]!;
-    if (!signedBy(cert, issuer) || !issuedBy(cert, issuer)) fail("dcap", "certificate chain is invalid");
+    if (!signedBy(cert, issuer) || !meetsIssuerConstraints(cert, issuer)) fail("dcap", "certificate chain is invalid");
     if (now < cert.notBefore || now >= cert.notAfter) fail("dcap", "certificate is outside its validity");
     const crl = crls.find((item) => equalBytes(item.issuer.raw, issuer.raw) || sameKey(item.issuer.publicKey, issuer.publicKey));
     if (crl === undefined) fail("dcap", "no CRL covers a certificate issuer");
@@ -273,7 +272,7 @@ export function checkChain(certs: Certificate[], root: Certificate, now: number,
 
 function verifyIntelSignature(cert: Certificate, payload: string, signature: unknown): void {
   if (typeof signature !== "string" || !/^[0-9a-fA-F]{128}$/.test(signature)) fail("dcap", "Intel signature is not 64 bytes of hex");
-  if (!verifyEcdsa(cert.publicKey, sha256(utf8Encode(payload)), fromHex(signature), "compact")) {
+  if (!verifyEcdsa(cert.publicKey, sha256(utf8Encode(payload)), fromCheckedHex(signature), "compact")) {
     fail("dcap", "Intel signature is invalid");
   }
 }
@@ -510,7 +509,7 @@ function number(value: unknown): number {
 
 function hexBytes(value: string, length: number): Uint8Array {
   if (!/^[0-9a-fA-F]+$/.test(value) || value.length !== length * 2) fail("dcap", "bad hex field");
-  return fromHex(value);
+  return fromCheckedHex(value);
 }
 
 function time(value: string): number {

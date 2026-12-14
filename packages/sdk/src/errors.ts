@@ -23,7 +23,7 @@ export type ChannelErrorCode =
   | "truncated"
   | "authentication";
 
-/** An EHBP exchange failed. `status` is the response status when a response arrived. */
+/** An EHBP exchange failed. `status` is the status of the response the failure came from, or null when nothing was sent. */
 export class ChannelError extends KeyConfigError {
   readonly code: ChannelErrorCode;
   readonly status: number | null;
