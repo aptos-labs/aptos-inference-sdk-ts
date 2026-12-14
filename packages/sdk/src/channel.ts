@@ -11,16 +11,17 @@ export interface AbortSignalLike {
   removeEventListener(type: "abort", listener: () => void): void;
 }
 
-export interface ByteRequest {
+/** `signal` is the signal the caller passed to `attest` or `channel.request`. */
+export interface ByteRequest<Signal extends AbortSignalLike = AbortSignalLike> {
   url: string;
   method: "GET" | "POST";
   headers: Readonly<Record<string, string>>;
-  body?: Uint8Array;
-  signal: AbortSignalLike;
+  body?: Uint8Array<ArrayBuffer>;
+  signal: Signal;
 }
 
 export interface ByteReader {
-  read(): Promise<{ done: boolean; value?: Uint8Array }>;
+  read(): Promise<{ done: boolean; value?: Uint8Array | undefined }>;
   cancel(reason?: unknown): Promise<void>;
 }
 
@@ -33,32 +34,32 @@ export interface ByteResponse {
 }
 
 /** Sends one request. It must not follow redirects. */
-export type ByteFetch = (request: ByteRequest) => Promise<ByteResponse>;
+export type ByteFetch<Signal extends AbortSignalLike = AbortSignalLike> = (request: ByteRequest<Signal>) => Promise<ByteResponse>;
 
-export interface ChannelRequest {
+export interface ChannelRequest<Signal extends AbortSignalLike = AbortSignalLike> {
   /** Origin-relative path, such as `/v1/chat/completions`. */
   path: string;
   method: "GET" | "POST";
   headers: Readonly<Record<string, string>>;
   /** Sealed to the attested key when non-empty. Absent or empty, the request and its response are plaintext. */
   body?: Uint8Array;
-  signal: AbortSignalLike;
+  signal: Signal;
 }
 
-export interface Channel {
+export interface Channel<Signal extends AbortSignalLike = AbortSignalLike> {
   readonly origin: string;
   readonly evidence: PinnedRouterEvidence;
   /** Milliseconds since the epoch. Requests at or after it fail with `expired`. */
   readonly expiresAt: number;
-  request(request: ChannelRequest): Promise<ByteResponse>;
+  request(request: ChannelRequest<Signal>): Promise<ByteResponse>;
 }
 
-export interface ChannelOptions {
+export interface ChannelOptions<Signal extends AbortSignalLike> {
   origin: string;
   evidence: PinnedRouterEvidence;
   expiresAt: number;
   publicKey: Uint8Array;
-  fetch: ByteFetch;
+  fetch: ByteFetch<Signal>;
   randomBytes: (n: number) => Uint8Array;
   now: () => number;
 }
@@ -66,7 +67,7 @@ export interface ChannelOptions {
 const PATH = /^\/(?!\/)[^\\#\s\x00-\x1f\x7f-\uffff]*$/;
 const MAX_PROBLEM = 64 * 1024;
 
-export function openChannel(options: ChannelOptions): Channel {
+export function openChannel<Signal extends AbortSignalLike>(options: ChannelOptions<Signal>): Channel<Signal> {
   return {
     origin: options.origin,
     evidence: options.evidence,
@@ -75,7 +76,7 @@ export function openChannel(options: ChannelOptions): Channel {
   };
 }
 
-async function send(options: ChannelOptions, request: ChannelRequest): Promise<ByteResponse> {
+async function send<Signal extends AbortSignalLike>(options: ChannelOptions<Signal>, request: ChannelRequest<Signal>): Promise<ByteResponse> {
   if (options.now() >= options.expiresAt) throw new ChannelError("expired", "the attested channel has expired", null);
   if (!PATH.test(request.path)) throw new ChannelError("cross-origin", "the path is not on the attested origin", null);
   const headers: Record<string, string> = {};
@@ -155,21 +156,31 @@ function decrypted(source: ByteReader, opener: FrameOpener, buffered: Uint8Array
       const queue = buffered;
       let ended = false;
       let cancelled = false;
-      let failure: unknown;
+      let failure: { reason: unknown } | undefined;
+      const stop = async (reason: unknown): Promise<void> => {
+        failure = { reason };
+        queue.length = 0;
+        await source.cancel(reason).catch(() => undefined);
+      };
       return {
         async read() {
           for (;;) {
             if (cancelled) return { done: true };
-            if (failure !== undefined) throw failure;
+            if (failure !== undefined) throw failure.reason;
             const value = queue.shift();
             if (value !== undefined) return { done: false, value };
             if (opener.error !== undefined) {
-              failure = opener.error;
-              await source.cancel(failure).catch(() => undefined);
+              await stop(opener.error);
               continue;
             }
             if (ended) return { done: true };
-            const next = await source.read();
+            let next: { done: boolean; value?: Uint8Array | undefined };
+            try {
+              next = await source.read();
+            } catch (error) {
+              await stop(error);
+              continue;
+            }
             if (cancelled) return { done: true };
             try {
               if (next.done) {
@@ -179,8 +190,7 @@ function decrypted(source: ByteReader, opener: FrameOpener, buffered: Uint8Array
                 for (const chunk of opener.push(next.value)) if (chunk.length > 0) queue.push(chunk);
               }
             } catch (error) {
-              failure = error;
-              await source.cancel(error).catch(() => undefined);
+              await stop(error);
             }
           }
         },

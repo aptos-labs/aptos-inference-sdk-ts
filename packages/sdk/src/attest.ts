@@ -64,20 +64,23 @@ export interface Recording {
 
 export type Verdict = { ok: true; evidence: PinnedRouterEvidence } | { ok: false; error: AttestFailure };
 
-export type Check = ({ ok: true; channel: Channel; evidence: PinnedRouterEvidence } | { ok: false; error: AttestFailure }) & {
+export type Check<Signal extends AbortSignalLike = AbortSignalLike> = (
+  | { ok: true; channel: Channel<Signal>; evidence: PinnedRouterEvidence }
+  | { ok: false; error: AttestFailure }
+) & {
   recording: Recording;
 };
 
-export interface AttestOptions {
+export interface AttestOptions<Signal extends AbortSignalLike = AbortSignalLike> {
   /** `https://host` or `https://host:port`, with a lowercase host. */
   origin: string;
   policy: RouterPolicy;
-  fetch: ByteFetch;
+  fetch: ByteFetch<Signal>;
   /** Returns `n` bytes from a cryptographically secure generator. */
   randomBytes: (n: number) => Uint8Array;
   /** Milliseconds since the epoch. */
   now: () => number;
-  signal: AbortSignalLike;
+  signal: Signal;
   onStep?: (event: StepEvent) => void;
 }
 
@@ -99,7 +102,7 @@ class Failed extends Error {
  * Attests the router at `origin` once with a fresh nonce and opens an EHBP channel to the attested key.
  * Every outcome resolves to a Check. It rejects only for invalid arguments.
  */
-export async function attest(options: AttestOptions): Promise<Check> {
+export async function attest<Signal extends AbortSignalLike>(options: AttestOptions<Signal>): Promise<Check<Signal>> {
   const { origin, policy, fetch, randomBytes, now, signal } = options;
   if (!ORIGIN.test(origin)) throw new TypeError("origin must be https://host[:port] with a lowercase host");
   const nonce = randomBytes(32);
@@ -208,10 +211,10 @@ class Progress {
   }
 }
 
-async function download(
-  fetch: ByteFetch,
+async function download<Signal extends AbortSignalLike>(
+  fetch: ByteFetch<Signal>,
   url: string,
-  signal: AbortSignalLike,
+  signal: Signal,
   limit: number,
   code: "document-unavailable" | "key-config-unavailable",
   record: (status: number) => void,
@@ -238,7 +241,7 @@ async function readAll(reader: ByteReader, limit: number, code: "document-unavai
   const chunks: Uint8Array[] = [];
   let length = 0;
   for (;;) {
-    let next: { done: boolean; value?: Uint8Array };
+    let next: { done: boolean; value?: Uint8Array | undefined };
     try {
       next = await reader.read();
     } catch (error) {

@@ -166,6 +166,27 @@ describe("channel.request", () => {
     expect(source!.settled()).toBe(true);
   });
 
+  it("keeps a source read failure terminal, with its original reason", async () => {
+    for (const reason of [undefined, new Error("connection reset")]) {
+      const handler: Handler = (request) => {
+        let frames: Uint8Array[] = [];
+        const sealed = encrypted(200, [text("first"), text("second")], (body) => (frames = [body.subarray(0, 25), body.subarray(25)]))(request);
+        const steps: (() => Promise<{ done: boolean; value?: Uint8Array }>)[] = [
+          async () => ({ done: false, value: frames[0]! }),
+          async () => Promise.reject(reason),
+          async () => ({ done: false, value: frames[1]! }),
+        ];
+        const reader = { read: () => (steps.shift() ?? (async () => ({ done: true })))(), cancel: async () => undefined };
+        return { ...sealed, body: { getReader: () => reader } };
+      };
+      const response = await channel(handler).opened.request(post());
+      const body = response.body!.getReader();
+      expect(new TextDecoder().decode((await body.read()).value)).toBe("first");
+      await expect(body.read()).rejects.toBe(reason);
+      await expect(body.read()).rejects.toBe(reason);
+    }
+  });
+
   it("fails a body that ends inside a frame as truncated", async () => {
     const cut = (body: Uint8Array) => [body.subarray(0, body.length - 1)];
     const response = await channel(encrypted(200, [text("first"), text("second")], cut)).opened.request(post());

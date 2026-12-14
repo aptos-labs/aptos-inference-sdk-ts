@@ -328,7 +328,7 @@ export class SecureClient {
     const responseHeaders = headersFrom(result.headers);
     let stream = nodeToWeb(result.body);
     if (sealed !== undefined && nonceHeader !== undefined) {
-      stream = stream.pipeThrough(decryptResponseStream(sealed.responseSecret, sealed.encapsulatedKey, decodeNonce(nonceHeader)));
+      stream = stream.pipeThrough(decryptResponseStream(sealed.responseSecret, sealed.encapsulatedKey, decodeNonce(nonceHeader), result.statusCode));
     }
     const usage = usageFrom(result.headers, result.trailers, stream);
     stream = usage.stream;
@@ -648,8 +648,9 @@ export function decryptResponseStream(
   responseSecret: Uint8Array,
   encapsulatedKey: Uint8Array,
   responseNonce: Uint8Array,
+  status: number | null = null,
 ): TransformStream<Uint8Array, Uint8Array> {
-  const opener = responseOpener(responseSecret, encapsulatedKey, responseNonce);
+  const opener = responseOpener(responseSecret, encapsulatedKey, responseNonce, status);
   return new TransformStream({
     transform(chunk, controller) {
       for (const plaintext of opener.push(chunk)) controller.enqueue(plaintext);

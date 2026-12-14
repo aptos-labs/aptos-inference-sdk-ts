@@ -155,8 +155,8 @@ const result = await generateText({
 import { attest, type ByteFetch } from "@aptos-labs/inference-sdk/react-native";
 import { getRandomBytes } from "expo-crypto";
 
-const byteFetch: ByteFetch = async ({ url, method, headers, body, signal }) => {
-  const response = await fetch(url, { method, headers, body, signal, redirect: "manual" });
+const byteFetch: ByteFetch<AbortSignal> = async ({ url, method, headers, body, signal }) => {
+  const response = await fetch(url, { method, headers, body: body ?? null, signal, redirect: "manual" });
   return { status: response.status, headers: [...response.headers], url: response.url, body: response.body };
 };
 
@@ -183,7 +183,7 @@ const check = await attest({
 | --- | --- |
 | `origin` | `https://host` or `https://host:port` with a lowercase host. Any other value makes `attest` reject with a `TypeError`. |
 | `policy` | The `RouterPolicy` described below. |
-| `fetch` | Sends one request and returns its status, headers, final URL, and a body with `getReader()`. It must not follow redirects. A response whose `url` differs from the request URL counts as a redirect. |
+| `fetch` | Sends one request and returns its status, headers, final URL, and a body with `getReader()`. It must not follow redirects. A response whose `url` differs from the request URL counts as a redirect. The request's `signal` is the signal passed to `attest` or `channel.request`, so `ByteFetch<AbortSignal>` receives an `AbortSignal`. |
 | `randomBytes` | Returns `n` bytes from a cryptographically secure generator. `attest` draws 32 bytes for the nonce. Each sealed request draws 32 bytes for its ephemeral key. |
 | `now` | Milliseconds since the epoch. |
 | `signal` | Abort signal. An abort ends the attestation with the `aborted` code. |
@@ -256,7 +256,7 @@ Other failures throw `ChannelError`, a `KeyConfigError` with a `code` and a `sta
 | `truncated` | The body ended inside a frame, or before any frame authenticated. |
 | `authentication` | A frame failed authentication. |
 
-After a body read fails, every later read throws the same error. Frames that authenticated before the failure are still delivered.
+After a body read fails, every later read throws the same error, including an error from the underlying reader. Frames that authenticated before the failure are still delivered.
 
 `@aptos-labs/inference-sdk/ehbp` exports the EHBP primitives the channel uses, such as `sealRequest`, `sealResponse`, `acceptRequest`, `openResponse`, and `parseKeyConfig`, for tests and servers.
 

@@ -20,7 +20,7 @@ const EMPTY = new Uint8Array(0);
 export interface SealedRequest {
   encapsulatedKey: Uint8Array;
   responseSecret: Uint8Array;
-  body: Uint8Array;
+  body: Uint8Array<ArrayBuffer>;
 }
 
 export interface AcceptedRequest {
@@ -74,7 +74,7 @@ export function acceptRequest(secretKey: Uint8Array, encapsulatedKey: Uint8Array
   return { plaintext, responseSecret: schedule.responseSecret };
 }
 
-export function sealResponse(responseSecret: Uint8Array, encapsulatedKey: Uint8Array, responseNonce: Uint8Array, chunks: readonly Uint8Array[]): Uint8Array {
+export function sealResponse(responseSecret: Uint8Array, encapsulatedKey: Uint8Array, responseNonce: Uint8Array, chunks: readonly Uint8Array[]): Uint8Array<ArrayBuffer> {
   const { key, nonce } = responseSchedule(responseSecret, encapsulatedKey, responseNonce);
   return sealFrames(key, nonce, chunks);
 }
@@ -167,17 +167,18 @@ export class FrameOpener {
   }
 }
 
-function sealFrames(key: Uint8Array, baseNonce: Uint8Array, chunks: readonly Uint8Array[]): Uint8Array {
-  const frames: Uint8Array[] = [];
-  for (const chunk of chunks) {
-    if (chunk.length === 0) continue;
-    const ciphertext = gcm(key, nonceFor(baseNonce, frames.length)).encrypt(chunk);
-    const frame = new Uint8Array(4 + ciphertext.length);
-    new DataView(frame.buffer).setUint32(0, ciphertext.length);
-    frame.set(ciphertext, 4);
-    frames.push(frame);
-  }
-  return concat(frames);
+function sealFrames(key: Uint8Array, baseNonce: Uint8Array, chunks: readonly Uint8Array[]): Uint8Array<ArrayBuffer> {
+  const frames = chunks.filter((chunk) => chunk.length > 0);
+  const out = new Uint8Array(frames.reduce((sum, chunk) => sum + 4 + chunk.length + gcm.tagLength, 0));
+  const view = new DataView(out.buffer);
+  let offset = 0;
+  frames.forEach((chunk, index) => {
+    const ciphertext = gcm(key, nonceFor(baseNonce, index)).encrypt(chunk);
+    view.setUint32(offset, ciphertext.length);
+    out.set(ciphertext, offset + 4);
+    offset += 4 + ciphertext.length;
+  });
+  return out;
 }
 
 function kemShared(dh: Uint8Array, kemContext: Uint8Array): Uint8Array {

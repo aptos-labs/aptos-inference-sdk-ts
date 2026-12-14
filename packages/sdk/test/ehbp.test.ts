@@ -313,7 +313,7 @@ describe("EHBP client", () => {
       body: JSON.stringify({ truncate: true }),
     });
     const failedUsage = usageMetrics(failed);
-    await expect(failed.arrayBuffer()).rejects.toBeInstanceOf(KeyConfigError);
+    await expect(failed.arrayBuffer()).rejects.toMatchObject({ name: "ChannelError", code: "truncated", status: 200 });
     expect(await failedUsage).toBe("prompt=1,completion=2,total=3,model=glm-5.3,cost_usd=0");
 
     const cancelled = await secure.fetch(`${origin}/v1/hold`, {
