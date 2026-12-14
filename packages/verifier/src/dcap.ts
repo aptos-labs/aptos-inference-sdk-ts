@@ -1,27 +1,39 @@
-import { createPublicKey, verify, X509Certificate, type KeyObject } from "node:crypto";
-
-import { X509Certificate as AsnCertificate, X509Crl } from "@peculiar/x509";
-
-import { decodeCanonicalBase64, equalBytes, p256Spki, rsToDer, sha256, zero } from "./bytes.js";
+import { concat, decodeCanonicalBase64, equalBytes, fromCheckedHex, hex, readU16BE, readU32LE, sha256, utf8, utf8Encode, zero } from "./bytes.js";
 import { childByOid, encodeOid, parseDer, sequence, unwrapOctet } from "./der.js";
 import type { CollateralEntry } from "./document.js";
 import { INTEL_PCS_V1 } from "./document.js";
 import { fail } from "./error.js";
-import { assertJson, rawObjectMember } from "./json.js";
 import { INTEL_SGX_ROOT_CA_DER } from "./intel-root.js";
+import { assertJson, rawObjectMember } from "./json.js";
 import { parseQuote, type ParsedQuote, type QeReport, type TdReport } from "./quote.js";
+import {
+  meetsIssuerConstraints,
+  parseCertificate,
+  parseCrl,
+  pemCertificates,
+  sameKey,
+  signedBy,
+  verifyEcdsa,
+  verifySigned,
+  type Certificate,
+} from "./x509.js";
+
+export interface SignedQuote {
+  quote: ParsedQuote;
+  pck: Certificate;
+  root: Certificate;
+  crls: Crl[];
+  pcs: Pcs;
+}
 
 export interface DcapResult {
-  quote: ParsedQuote;
-  tcbStatus: string;
+  tcbStatus: "UpToDate";
   advisoryIds: string[];
-  evalDataNumber: number;
+  fmspc: string;
+  editions: { tcbInfo: number; qeIdentity: number };
   collateralExpiresAt: number;
 }
 
-interface TcbComponent {
-  svn: number;
-}
 interface TcbLevel {
   sgx: number[];
   tdx: number[];
@@ -38,9 +50,9 @@ interface ModuleLevel {
 }
 interface ModuleIdentity {
   id: string;
-  mrsigner: Buffer;
-  attributes: Buffer;
-  attributesMask: Buffer;
+  mrsigner: Uint8Array;
+  attributes: Uint8Array;
+  attributesMask: Uint8Array;
   levels: ModuleLevel[];
 }
 interface TcbInfo {
@@ -48,9 +60,9 @@ interface TcbInfo {
   version: number;
   issue: number;
   next: number;
-  fmspc: Buffer;
+  fmspc: Uint8Array;
   eval: number;
-  module: { mrsigner: Buffer; attributes: Buffer; attributesMask: Buffer };
+  module: { mrsigner: Uint8Array; attributes: Uint8Array; attributesMask: Uint8Array };
   identities: ModuleIdentity[];
   levels: TcbLevel[];
 }
@@ -59,82 +71,96 @@ interface QeIdentity {
   version: number;
   issue: number;
   next: number;
+  eval: number;
   miscselect: number;
   miscselectMask: number;
-  attributes: Buffer;
-  attributesMask: Buffer;
-  mrsigner: Buffer;
+  attributes: Uint8Array;
+  attributesMask: Uint8Array;
+  mrsigner: Uint8Array;
   isvProdId: number;
   levels: ModuleLevel[];
 }
+interface Pcs {
+  tcbBody: string;
+  tcbChain: string;
+  qeBody: string;
+  qeChain: string;
+  pckCrl: Uint8Array;
+  rootCrl: Uint8Array;
+}
 
-const INTEL_VENDOR = Buffer.from("939a7233f79c4ca9940a0db3957f0607", "hex");
+const INTEL_VENDOR = fromCheckedHex("939a7233f79c4ca9940a0db3957f0607");
+const SGX_EXTENSION = encodeOid("1.2.840.113741.1.13.1");
 
-export function verifyDcap(
-  quoteBytes: Buffer,
+export function verifySignatures(
+  quoteBytes: Uint8Array,
   collateral: CollateralEntry[],
   now: number,
-  rootDer: Buffer = INTEL_SGX_ROOT_CA_DER,
-): DcapResult {
+  rootDer: Uint8Array = INTEL_SGX_ROOT_CA_DER,
+): SignedQuote {
   const quote = parseQuote(quoteBytes);
-  if (!quote.qeVendorId.equals(INTEL_VENDOR)) fail("dcap", "unexpected QE vendor");
-  const root = new X509Certificate(rootDer);
+  if (!equalBytes(quote.qeVendorId, INTEL_VENDOR)) fail("dcap", "unexpected QE vendor");
+  const root = parseCertificate(rootDer, "dcap");
   const pcs = loadPcs(collateral);
-  const rootCrl = readCrl(pcs.rootCrl, root.publicKey, root, now);
-  const pckCerts = pemCerts(quote.pckChainPem);
+  const rootCrl = readCrl(pcs.rootCrl, root, now);
+  const pckCerts = pemCertificates(utf8(quote.pckChainPem, "PCK chain"), "dcap");
   if (pckCerts.length < 2) fail("dcap", "PCK chain is too short");
-  const pckIssuer = pckCerts[1]!;
-  const pckCrl = readCrl(pcs.pckCrl, pckIssuer.publicKey, pckIssuer, now);
-  checkChain(pckCerts, root, now, [rootCrl, pckCrl]);
-  const tcbCerts = pemCerts(Buffer.from(pcs.tcbChain));
-  checkChain(tcbCerts, root, now, [rootCrl, pckCrl]);
-  const tcbRaw = pcs.tcbBody;
-  const tcbSigned = Buffer.from(rawObjectMember(tcbRaw, "tcbInfo", "dcap"));
-  const tcbSignature = decodeHexSignature(JSON.parse(rawObjectMember(tcbRaw, "signature", "dcap")) as string);
-  verifySigned(tcbCerts[0]!, tcbSigned, tcbSignature);
-  const tcb = parseTcb(JSON.parse(tcbSigned.toString("utf8")) as Record<string, unknown>);
+  const pckCrl = readCrl(pcs.pckCrl, pckCerts[1]!, now);
+  const crls = [rootCrl, pckCrl];
+  checkChain(pckCerts, root, now, crls);
+  const pck = pckCerts[0]!;
+  if (!verifyEcdsa(pck.publicKey, sha256(quote.qeReport.raw), quote.qeSignature, "compact")) {
+    fail("dcap", "quote signature is invalid");
+  }
+  const bound = sha256(concat([quote.attestationKey, quote.qeAuthData]));
+  if (!equalBytes(quote.qeReport.reportData.subarray(0, 32), bound)) fail("dcap", "QE report data mismatch");
+  const attestationKey = { curve: "p256" as const, point: concat([Uint8Array.of(0x04), quote.attestationKey]) };
+  if (!verifyEcdsa(attestationKey, sha256(quote.signed), quote.signature, "compact")) {
+    fail("dcap", "quote signature is invalid");
+  }
+  return { quote, pck, root, crls, pcs };
+}
+
+export function verifyCollateral(signed: SignedQuote, now: number): DcapResult {
+  const { quote, pck, root, crls, pcs } = signed;
+  const tcbCerts = pemCertificates(pcs.tcbChain, "dcap");
+  checkChain(tcbCerts, root, now, crls);
+  const tcbSigned = rawObjectMember(pcs.tcbBody, "tcbInfo", "dcap");
+  verifyIntelSignature(tcbCerts[0]!, tcbSigned, JSON.parse(rawObjectMember(pcs.tcbBody, "signature", "dcap")));
+  const tcb = parseTcb(JSON.parse(tcbSigned) as Record<string, unknown>);
   if (now < tcb.issue) fail("dcap", "TCB info is not yet valid");
   if (now > tcb.next) fail("dcap", "TCB info has expired");
 
-  const qeCerts = pemCerts(Buffer.from(pcs.qeChain));
-  const sameChain = certsEqual(qeCerts, tcbCerts);
-  if (!sameChain) checkChain(qeCerts, root, now, [rootCrl, pckCrl]);
-  const qeRaw = pcs.qeBody;
-  const qeSigned = Buffer.from(rawObjectMember(qeRaw, "enclaveIdentity", "dcap"));
-  const qeSignature = decodeHexSignature(JSON.parse(rawObjectMember(qeRaw, "signature", "dcap")) as string);
-  verifySigned(qeCerts[0]!, qeSigned, qeSignature);
-  const qe = parseQeIdentity(JSON.parse(qeSigned.toString("utf8")) as Record<string, unknown>);
+  const qeCerts = pemCertificates(pcs.qeChain, "dcap");
+  const sameChain = qeCerts.length === tcbCerts.length && qeCerts.every((cert, index) => equalBytes(cert.raw, tcbCerts[index]!.raw));
+  if (!sameChain) checkChain(qeCerts, root, now, crls);
+  const qeSigned = rawObjectMember(pcs.qeBody, "enclaveIdentity", "dcap");
+  verifyIntelSignature(qeCerts[0]!, qeSigned, JSON.parse(rawObjectMember(pcs.qeBody, "signature", "dcap")));
+  const qe = parseQeIdentity(JSON.parse(qeSigned) as Record<string, unknown>);
   if (now < qe.issue) fail("dcap", "QE identity is not yet valid");
   if (now > qe.next) fail("dcap", "QE identity has expired");
   if (qe.id !== "TD_QE" || (qe.version !== 2 && qe.version !== 3)) {
     fail("dcap", "QE identity is not TD_QE");
   }
 
-  const pck = pckCerts[0]!;
   const platform = readPck(pck.raw);
-  if (!platform.fmspc.equals(tcb.fmspc)) fail("dcap", "FMSPC mismatch");
-  verifyRaw(pck.publicKey, quote.qeReport.raw, quote.qeSignature);
-  const bound = sha256(Buffer.concat([quote.attestationKey, quote.qeAuthData]));
-  if (!quote.qeReport.reportData.subarray(0, 32).equals(bound)) fail("dcap", "QE report data mismatch");
+  if (!equalBytes(platform.fmspc, tcb.fmspc)) fail("dcap", "FMSPC mismatch");
   const qeLevel = matchQe(quote.qeReport, qe);
-  verifyRaw(createPublicKey({ key: p256Spki(quote.attestationKey), format: "der", type: "spki" }), quote.signed, quote.signature);
 
   if (tcb.version < 3 || tcb.id !== "TDX") fail("dcap", "TCB info is not TDX");
   const platformLevels = evaluateTdx(tcb, platform.cpuSvn, platform.pceSvn, quote.td.teeTcbSvn);
   verifyModule(tcb, quote.td);
   const advisories = [...new Set([...platformLevels, qeLevel].flatMap((level) => level.advisories))];
   return {
-    quote,
     tcbStatus: "UpToDate",
     advisoryIds: advisories,
-    evalDataNumber: tcb.eval,
+    fmspc: hex(tcb.fmspc),
+    editions: { tcbInfo: tcb.eval, qeIdentity: qe.eval },
     collateralExpiresAt: Math.min(tcb.next, qe.next),
   };
 }
 
-function loadPcs(entries: CollateralEntry[]): {
-  tcbBody: string; tcbChain: string; qeBody: string; qeChain: string; pckCrl: Buffer; rootCrl: Buffer;
-} {
+function loadPcs(entries: CollateralEntry[]): Pcs {
   const entry = entries.find((item) => item.role === "endorsement" && item.format === INTEL_PCS_V1 && item.subjects.includes("cpu"));
   if (entry === undefined) fail("dcap", "missing Intel PCS collateral");
   const responses = entry.data.responses;
@@ -143,8 +169,8 @@ function loadPcs(entries: CollateralEntry[]): {
   let tcbChain: string | undefined;
   let qeBody: string | undefined;
   let qeChain: string | undefined;
-  let pckCrl: Buffer | undefined;
-  let rootCrl: Buffer | undefined;
+  let pckCrl: Uint8Array | undefined;
+  let rootCrl: Uint8Array | undefined;
   for (const response of responses) {
     if (response === null || typeof response !== "object") fail("dcap", "bad PCS response");
     const record = response as Record<string, unknown>;
@@ -154,29 +180,19 @@ function loadPcs(entries: CollateralEntry[]): {
     const bytes = decodeCanonicalBase64(body, url);
     const kind = classify(url);
     if (kind === "pckcrl") {
+      // The issuer chain is not used: the PCK chain in the quote names the CRL signer. The header is still required.
+      header(record.headers, ["SGX-PCK-CRL-Issuer-Chain"]);
       pckCrl = bytes;
-      tcbChain ??= undefined;
-      const chain = header(record.headers, ["SGX-PCK-CRL-Issuer-Chain"]);
-      void chain;
-      continue;
-    }
-    if (kind === "tcb") {
-      tcbBody = bytes.toString("utf8");
+    } else if (kind === "tcb") {
+      tcbBody = utf8(bytes, "TCB info");
       tcbChain = header(record.headers, ["SGX-TCB-Info-Issuer-Chain", "TCB-Info-Issuer-Chain"]);
     } else if (kind === "qe") {
-      qeBody = bytes.toString("utf8");
+      qeBody = utf8(bytes, "QE identity");
       qeChain = header(record.headers, ["SGX-Enclave-Identity-Issuer-Chain"]);
     } else if (kind === "rootcrl") {
       rootCrl = bytes;
     } else {
       fail("dcap", `unrecognized PCS response ${url}`);
-    }
-  }
-  // The loop above stores the PCK CRL issuer only to require the header.
-  for (const response of responses) {
-    const record = response as Record<string, unknown>;
-    if (classify(String(record.url)) === "pckcrl") {
-      header(record.headers, ["SGX-PCK-CRL-Issuer-Chain"]);
     }
   }
   if (tcbBody === undefined || tcbChain === undefined || qeBody === undefined || qeChain === undefined || pckCrl === undefined || rootCrl === undefined) {
@@ -213,94 +229,52 @@ function percentDecode(value: string): string {
   const bytes: number[] = [];
   for (let i = 0; i < value.length; i += 1) {
     if (value[i] === "%") {
-      const hex = value.slice(i + 1, i + 3);
-      if (!/^[0-9a-fA-F]{2}$/.test(hex)) fail("dcap", "bad percent-encoding");
-      bytes.push(Number.parseInt(hex, 16));
+      const pair = value.slice(i + 1, i + 3);
+      if (!/^[0-9a-fA-F]{2}$/.test(pair)) fail("dcap", "bad percent-encoding");
+      bytes.push(Number.parseInt(pair, 16));
       i += 2;
     } else {
       bytes.push(value.charCodeAt(i));
     }
   }
-  return Buffer.from(bytes).toString("utf8");
+  return utf8(Uint8Array.from(bytes), "issuer chain header");
 }
 
-interface Crl {
-  issuer: X509Certificate;
+export interface Crl {
+  issuer: Certificate;
   serials: bigint[];
 }
 
-export function readCrl(bytes: Buffer, key: KeyObject, issuer: X509Certificate, now: number): Crl {
-  const top = parseDer(bytes);
-  if (top.end !== bytes.length) fail("dcap", "trailing bytes after the CRL");
-  const outer = sequence(top);
-  const tbs = outer[0];
-  const signature = outer[2];
-  if (outer.length !== 3 || tbs === undefined || signature === undefined || signature.tag !== 0x03) {
-    fail("dcap", "malformed CRL");
-  }
-  if (signature.value[0] !== 0) fail("dcap", "CRL signature has unused bits");
-  const signed = bytes.subarray(top.header + tbs.start, top.header + tbs.end);
-  if (!verify("sha256", signed, key, signature.value.subarray(1))) fail("dcap", "CRL signature is invalid");
-  let crl: X509Crl;
-  try {
-    crl = new X509Crl(new Uint8Array(bytes));
-  } catch {
-    fail("dcap", "malformed CRL");
-  }
-  if (crl.issuer !== new AsnCertificate(issuer.raw).subject) fail("dcap", "CRL issuer does not match the signer");
-  if (crl.thisUpdate.getTime() / 1000 > now) fail("dcap", "CRL is not yet valid");
-  const nextUpdate = crl.nextUpdate;
-  if (nextUpdate === undefined) fail("dcap", "CRL has no nextUpdate");
-  if (now > nextUpdate.getTime() / 1000) fail("dcap", "CRL has expired");
-  const serials = crl.entries.map((entry) => BigInt(`0x${entry.serialNumber}`));
-  return { issuer, serials };
+export function readCrl(bytes: Uint8Array, issuer: Certificate, now: number): Crl {
+  const crl = parseCrl(bytes, "dcap");
+  if (!verifySigned(issuer.publicKey, crl.signatureAlgorithm, crl.tbs, crl.signature)) fail("dcap", "CRL signature is invalid");
+  if (!equalBytes(crl.issuer, issuer.subject)) fail("dcap", "CRL issuer does not match the signer");
+  if (crl.thisUpdate > now) fail("dcap", "CRL is not yet valid");
+  if (crl.nextUpdate === undefined) fail("dcap", "CRL has no nextUpdate");
+  if (now > crl.nextUpdate) fail("dcap", "CRL has expired");
+  return { issuer, serials: crl.serials.map((serial) => BigInt(`0x${serial}`)) };
 }
 
-function pemCerts(pem: Buffer): X509Certificate[] {
-  const text = pem.toString("utf8");
-  const blocks = text.match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g);
-  if (blocks === null || blocks.length === 0) fail("dcap", "certificate chain is not PEM");
-  const leftover = text
-    .replace(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g, "")
-    .replace(/[\s\0]/g, "");
-  if (leftover.length > 0) fail("dcap", "PEM chain has extra content");
-  return blocks.map((block) => new X509Certificate(block));
-}
-
-export function checkChain(certs: X509Certificate[], root: X509Certificate, now: number, crls: Crl[]): void {
-  const chain = certs[certs.length - 1]?.publicKey.equals(root.publicKey) ? certs.slice(0, -1) : certs;
+export function checkChain(certs: Certificate[], root: Certificate, now: number, crls: Crl[]): void {
+  const last = certs[certs.length - 1];
+  const chain = last !== undefined && sameKey(last.publicKey, root.publicKey) ? certs.slice(0, -1) : certs;
   const anchors = [...chain, root];
   for (let i = 0; i < chain.length; i += 1) {
     const cert = chain[i]!;
     const issuer = anchors[i + 1]!;
-    if (!cert.verify(issuer.publicKey) || !cert.checkIssued(issuer)) fail("dcap", "certificate chain is invalid");
-    const from = Date.parse(cert.validFrom) / 1000;
-    const to = Date.parse(cert.validTo) / 1000;
-    if (now < from || now >= to) fail("dcap", "certificate is outside its validity");
-    const crl = crls.find((item) => item.issuer.raw.equals(issuer.raw) || item.issuer.publicKey.equals(issuer.publicKey));
+    if (!signedBy(cert, issuer) || !meetsIssuerConstraints(cert, issuer)) fail("dcap", "certificate chain is invalid");
+    if (now < cert.notBefore || now >= cert.notAfter) fail("dcap", "certificate is outside its validity");
+    const crl = crls.find((item) => equalBytes(item.issuer.raw, issuer.raw) || sameKey(item.issuer.publicKey, issuer.publicKey));
     if (crl === undefined) fail("dcap", "no CRL covers a certificate issuer");
-    const serial = BigInt(`0x${cert.serialNumber}`);
-    if (crl.serials.includes(serial)) fail("dcap", "certificate is revoked");
+    if (crl.serials.includes(BigInt(`0x${cert.serial}`))) fail("dcap", "certificate is revoked");
   }
 }
 
-function certsEqual(left: X509Certificate[], right: X509Certificate[]): boolean {
-  return left.length === right.length && left.every((cert, index) => cert.raw.equals(right[index]!.raw));
-}
-
-function verifySigned(cert: X509Certificate, payload: Buffer, signature: Buffer): void {
-  if (!verify("sha256", payload, cert.publicKey, rsToDer(signature))) {
+function verifyIntelSignature(cert: Certificate, payload: string, signature: unknown): void {
+  if (typeof signature !== "string" || !/^[0-9a-fA-F]{128}$/.test(signature)) fail("dcap", "Intel signature is not 64 bytes of hex");
+  if (!verifyEcdsa(cert.publicKey, sha256(utf8Encode(payload)), fromCheckedHex(signature), "compact")) {
     fail("dcap", "Intel signature is invalid");
   }
-}
-
-function verifyRaw(key: KeyObject, payload: Buffer, signature: Buffer): void {
-  if (!verify("sha256", payload, key, rsToDer(signature))) fail("dcap", "quote signature is invalid");
-}
-
-function decodeHexSignature(value: string): Buffer {
-  if (!/^[0-9a-fA-F]+$/.test(value) || value.length !== 128) fail("dcap", "Intel signature is not 64 bytes of hex");
-  return Buffer.from(value, "hex");
 }
 
 function parseTcb(info: Record<string, unknown>): TcbInfo {
@@ -313,12 +287,12 @@ function parseTcb(info: Record<string, unknown>): TcbInfo {
     version: number(info.version),
     issue: time(string(info.issueDate)),
     next: time(string(info.nextUpdate)),
-    fmspc: Buffer.from(string(info.fmspc), "hex"),
+    fmspc: hexBytes(string(info.fmspc), 6),
     eval: number(info.tcbEvaluationDataNumber),
     module: {
-      mrsigner: hexBuf(string(module.mrsigner), 48),
-      attributes: hexBuf(string(module.attributes), 8),
-      attributesMask: hexBuf(string(module.attributesMask), 8),
+      mrsigner: hexBytes(string(module.mrsigner), 48),
+      attributes: hexBytes(string(module.attributes), 8),
+      attributesMask: hexBytes(string(module.attributesMask), 8),
     },
     identities,
     levels,
@@ -339,9 +313,9 @@ function parseIdentity(value: unknown): ModuleIdentity {
   }) : [];
   return {
     id: string(record.id),
-    mrsigner: hexBuf(string(record.mrsigner), 48),
-    attributes: hexBuf(string(record.attributes), 8),
-    attributesMask: hexBuf(string(record.attributesMask), 8),
+    mrsigner: hexBytes(string(record.mrsigner), 48),
+    attributes: hexBytes(string(record.attributes), 8),
+    attributesMask: hexBytes(string(record.attributesMask), 8),
     levels,
   };
 }
@@ -374,11 +348,12 @@ function parseQeIdentity(info: Record<string, unknown>): QeIdentity {
     version: number(info.version),
     issue: time(string(info.issueDate)),
     next: time(string(info.nextUpdate)),
-    miscselect: hexBuf(string(info.miscselect), 4).readUInt32LE(),
-    miscselectMask: hexBuf(string(info.miscselectMask), 4).readUInt32LE(),
-    attributes: hexBuf(string(info.attributes), 16),
-    attributesMask: hexBuf(string(info.attributesMask), 16),
-    mrsigner: hexBuf(string(info.mrsigner), 32),
+    eval: number(info.tcbEvaluationDataNumber),
+    miscselect: readU32LE(hexBytes(string(info.miscselect), 4), 0),
+    miscselectMask: readU32LE(hexBytes(string(info.miscselectMask), 4), 0),
+    attributes: hexBytes(string(info.attributes), 16),
+    attributesMask: hexBytes(string(info.attributesMask), 16),
+    mrsigner: hexBytes(string(info.mrsigner), 32),
     isvProdId: number(info.isvprodid),
     levels,
   };
@@ -396,10 +371,10 @@ function advisories(value: unknown): string[] {
 }
 
 function compareLevels(a: TcbLevel, b: TcbLevel): number {
-  return compareBytes(b.sgx, a.sgx) || b.pce - a.pce || compareBytes(b.tdx, a.tdx);
+  return compareNumbers(b.sgx, a.sgx) || b.pce - a.pce || compareNumbers(b.tdx, a.tdx);
 }
 
-function compareBytes(left: number[], right: number[]): number {
+function compareNumbers(left: number[], right: number[]): number {
   const count = Math.min(left.length, right.length);
   for (let i = 0; i < count; i += 1) {
     if (left[i] !== right[i]) return left[i]! - right[i]!;
@@ -409,7 +384,7 @@ function compareBytes(left: number[], right: number[]): number {
 
 // Matches go-tdx-guest: the platform level and the TDX module level must each
 // be UpToDate on their own; statuses are not converged.
-export function evaluateTdx(tcb: TcbInfo, cpu: Buffer, pce: number, tee: Buffer): Array<TcbLevel | ModuleLevel> {
+export function evaluateTdx(tcb: TcbInfo, cpu: Uint8Array, pce: number, tee: Uint8Array): Array<TcbLevel | ModuleLevel> {
   const level = tcb.levels.find((candidate) => meets(candidate, cpu, pce, tee));
   if (level === undefined) fail("dcap", "no matching TCB level");
   requireUpToDate("TCB", level.status);
@@ -423,7 +398,7 @@ function requireUpToDate(component: string, status: string): void {
   if (status !== "UpToDate") fail("tdx", `${component} status is not UpToDate, found ${status}`);
 }
 
-function meets(level: TcbLevel, cpu: Buffer, pce: number, tee: Buffer): boolean {
+function meets(level: TcbLevel, cpu: Uint8Array, pce: number, tee: Uint8Array): boolean {
   if (pce < level.pce || level.sgx.length !== cpu.length) return false;
   if (cpu.some((byte, index) => byte < level.sgx[index]!)) return false;
   if (level.tdx.length !== tee.length) return false;
@@ -442,26 +417,24 @@ function highestSvn(levels: readonly ModuleLevel[], svn: number): ModuleLevel | 
   return match;
 }
 
-function matchModule(tcb: TcbInfo, tee: Buffer): ModuleLevel | undefined {
-  if (tee[1] === 0) return undefined;
-  const wanted = `TDX_${tee[1]!.toString(16).padStart(2, "0")}`.toUpperCase();
+function moduleIdentity(tcb: TcbInfo, version: number): ModuleIdentity {
+  const wanted = `TDX_${version.toString(16).padStart(2, "0")}`.toUpperCase();
   const identity = tcb.identities.find((item) => item.id.toUpperCase() === wanted);
   if (identity === undefined) fail("dcap", `missing TDX module identity ${wanted}`);
-  const level = highestSvn(identity.levels, tee[0]!);
+  return identity;
+}
+
+function matchModule(tcb: TcbInfo, tee: Uint8Array): ModuleLevel | undefined {
+  if (tee[1] === 0) return undefined;
+  const level = highestSvn(moduleIdentity(tcb, tee[1]!).levels, tee[0]!);
   if (level === undefined) fail("dcap", "TDX module SVN is below the published minimum");
   return level;
 }
 
 function verifyModule(tcb: TcbInfo, td: TdReport): void {
-  let expected = tcb.module;
   const version = td.teeTcbSvn[1] ?? 0;
-  if (version > 0) {
-    const wanted = `TDX_${version.toString(16).padStart(2, "0")}`.toUpperCase();
-    const identity = tcb.identities.find((item) => item.id.toUpperCase() === wanted);
-    if (identity === undefined) fail("dcap", "missing TDX module identity");
-    expected = identity;
-  }
-  if (!td.mrSignerSeam.equals(expected.mrsigner)) fail("dcap", "TDX module signer mismatch");
+  const expected = version > 0 ? moduleIdentity(tcb, version) : tcb.module;
+  if (!equalBytes(td.mrSignerSeam, expected.mrsigner)) fail("dcap", "TDX module signer mismatch");
   for (let i = 0; i < 8; i += 1) {
     const mask = expected.attributesMask[i]!;
     if ((td.seamAttributes[i]! & mask) !== (expected.attributes[i]! & mask)) {
@@ -472,7 +445,7 @@ function verifyModule(tcb: TcbInfo, td: TdReport): void {
 }
 
 export function matchQe(report: QeReport, identity: QeIdentity): ModuleLevel {
-  if (!report.mrSigner.equals(identity.mrsigner)) fail("dcap", "QE signer mismatch");
+  if (!equalBytes(report.mrSigner, identity.mrsigner)) fail("dcap", "QE signer mismatch");
   if ((report.attributes[0]! & 0x02) !== 0) fail("dcap", "QE debug mode is enabled");
   if (report.isvProdId !== identity.isvProdId) fail("dcap", "QE product id mismatch");
   if ((report.miscSelect & identity.miscselectMask) !== (identity.miscselect & identity.miscselectMask)) {
@@ -488,7 +461,7 @@ export function matchQe(report: QeReport, identity: QeIdentity): ModuleLevel {
   return level;
 }
 
-function readPck(der: Buffer): { fmspc: Buffer; cpuSvn: Buffer; pceSvn: number } {
+function readPck(der: Uint8Array): { fmspc: Uint8Array; cpuSvn: Uint8Array; pceSvn: number } {
   const cert = sequence(parseDer(der));
   const tbs = cert[0];
   if (tbs === undefined) fail("dcap", "bad PCK certificate");
@@ -498,7 +471,7 @@ function readPck(der: Buffer): { fmspc: Buffer; cpuSvn: Buffer; pceSvn: number }
   const extensionList = sequence(parseDer(extensions.value));
   const sgx = extensionList.find((item) => {
     const [oid] = sequence(item);
-    return oid?.tag === 0x06 && oid.value.equals(encodeOid("1.2.840.113741.1.13.1"));
+    return oid?.tag === 0x06 && equalBytes(oid.value, SGX_EXTENSION);
   });
   if (sgx === undefined) fail("dcap", "PCK certificate has no SGX extension");
   const octet = sequence(sgx).find((part) => part.tag === 0x04);
@@ -514,7 +487,7 @@ function readPck(der: Buffer): { fmspc: Buffer; cpuSvn: Buffer; pceSvn: number }
     fail("dcap", "PCK TCB extension is malformed");
   }
   const pceBytes = pce.value;
-  const pceSvn = pceBytes.length === 1 ? pceBytes[0]! : pceBytes.length === 2 ? pceBytes.readUInt16BE() : NaN;
+  const pceSvn = pceBytes.length === 1 ? pceBytes[0]! : pceBytes.length === 2 ? readU16BE(pceBytes, 0) : NaN;
   if (!Number.isInteger(pceSvn)) fail("dcap", "PCE SVN is malformed");
   return { fmspc: fmspc.value, cpuSvn: cpu.value, pceSvn };
 }
@@ -534,9 +507,9 @@ function number(value: unknown): number {
   return value;
 }
 
-function hexBuf(value: string, length: number): Buffer {
+function hexBytes(value: string, length: number): Uint8Array {
   if (!/^[0-9a-fA-F]+$/.test(value) || value.length !== length * 2) fail("dcap", "bad hex field");
-  return Buffer.from(value, "hex");
+  return fromCheckedHex(value);
 }
 
 function time(value: string): number {
@@ -545,7 +518,7 @@ function time(value: string): number {
   return parsed / 1000;
 }
 
-export function reportDataMatches(quote: ParsedQuote, expected: Buffer): void {
+export function reportDataMatches(quote: ParsedQuote, expected: Uint8Array): void {
   if (!equalBytes(quote.td.reportData, expected)) fail("dcap", "quote report data mismatch");
 }
 

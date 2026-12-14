@@ -7,14 +7,12 @@ import { Agent, request as undiciRequest, type Dispatcher } from "undici";
 
 import { injectCacheSecret, resolveCacheSecret } from "./cache-secret.js";
 import {
-  decryptResponseStream,
   parseKeyConfig,
+  responseOpener,
   sealRequest,
   ENCAPSULATED_KEY,
   KEYS_PATH,
   RESPONSE_NONCE,
-  USAGE_REQUEST,
-  USAGE_RESPONSE,
 } from "./ehbp.js";
 import {
   KeyConfigError,
@@ -31,6 +29,8 @@ import { pinnedAgent, pinnedFetch, pinnedRequest, recordingAgent } from "./trans
 export const DEFAULT_ENCLAVE = "https://router.inference.aptoslabs.com";
 export const DEFAULT_REPO = "aptos-labs/confidential-model-router";
 const ATTESTATION_PATH = "/.well-known/tinfoil-attestation";
+const USAGE_REQUEST = "x-tinfoil-request-usage-metrics";
+const USAGE_RESPONSE = "x-tinfoil-usage-metrics";
 const HOUR_SECONDS = 60 * 60;
 
 export type Transport = "tls" | "ehbp";
@@ -292,7 +292,7 @@ export class SecureClient {
     const headers = new Headers(init.headers);
     headers.delete(ENCAPSULATED_KEY);
     const plaintext = await bodyBytes(init.body);
-    const sealed = plaintext !== null && plaintext.byteLength > 0 ? sealRequest(session.hpkePublicKey, plaintext) : undefined;
+    const sealed = plaintext !== null && plaintext.byteLength > 0 ? sealRequest(session.hpkePublicKey, plaintext, randomBytes(32)) : undefined;
     if (sealed !== undefined) headers.set(ENCAPSULATED_KEY, Buffer.from(sealed.encapsulatedKey).toString("hex"));
     const result = await undiciRequest(url, {
       method: init.method ?? "GET",
@@ -328,7 +328,7 @@ export class SecureClient {
     const responseHeaders = headersFrom(result.headers);
     let stream = nodeToWeb(result.body);
     if (sealed !== undefined && nonceHeader !== undefined) {
-      stream = stream.pipeThrough(decryptResponseStream(sealed.responseSecret, sealed.encapsulatedKey, decodeNonce(nonceHeader)));
+      stream = stream.pipeThrough(decryptResponseStream(sealed.responseSecret, sealed.encapsulatedKey, decodeNonce(nonceHeader), result.statusCode));
     }
     const usage = usageFrom(result.headers, result.trailers, stream);
     stream = usage.stream;
@@ -640,6 +640,23 @@ function nodeToWeb(body: Readable): ReadableStream<Uint8Array> {
       body.on("error", () => undefined);
       await iterator.return?.().catch(() => undefined);
       body.destroy();
+    },
+  });
+}
+
+export function decryptResponseStream(
+  responseSecret: Uint8Array,
+  encapsulatedKey: Uint8Array,
+  responseNonce: Uint8Array,
+  status: number | null = null,
+): TransformStream<Uint8Array, Uint8Array> {
+  const opener = responseOpener(responseSecret, encapsulatedKey, responseNonce, status);
+  return new TransformStream({
+    transform(chunk, controller) {
+      for (const plaintext of opener.push(chunk)) controller.enqueue(plaintext);
+    },
+    flush() {
+      opener.end();
     },
   });
 }

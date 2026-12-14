@@ -1,65 +1,66 @@
+import { readU16LE, readU32LE } from "./bytes.js";
 import { fail } from "./error.js";
 
 export interface TdReport {
-  teeTcbSvn: Buffer;
-  mrSeam: Buffer;
-  mrSignerSeam: Buffer;
-  seamAttributes: Buffer;
-  tdAttributes: Buffer;
-  xfam: Buffer;
-  mrTd: Buffer;
-  mrConfigId: Buffer;
-  mrOwner: Buffer;
-  mrOwnerConfig: Buffer;
-  rtmrs: [Buffer, Buffer, Buffer, Buffer];
-  reportData: Buffer;
+  teeTcbSvn: Uint8Array;
+  mrSeam: Uint8Array;
+  mrSignerSeam: Uint8Array;
+  seamAttributes: Uint8Array;
+  tdAttributes: Uint8Array;
+  xfam: Uint8Array;
+  mrTd: Uint8Array;
+  mrConfigId: Uint8Array;
+  mrOwner: Uint8Array;
+  mrOwnerConfig: Uint8Array;
+  rtmrs: [Uint8Array, Uint8Array, Uint8Array, Uint8Array];
+  reportData: Uint8Array;
 }
 
 export interface QeReport {
   miscSelect: number;
-  attributes: Buffer;
-  mrSigner: Buffer;
+  attributes: Uint8Array;
+  mrSigner: Uint8Array;
   isvProdId: number;
   isvSvn: number;
-  reportData: Buffer;
-  raw: Buffer;
+  reportData: Uint8Array;
+  raw: Uint8Array;
 }
 
 export interface ParsedQuote {
   version: number;
   attestationKeyType: number;
   teeType: number;
-  qeVendorId: Buffer;
-  signed: Buffer;
+  qeVendorId: Uint8Array;
+  signed: Uint8Array;
   td: TdReport;
-  signature: Buffer;
-  attestationKey: Buffer;
+  signature: Uint8Array;
+  attestationKey: Uint8Array;
   qeReport: QeReport;
-  qeSignature: Buffer;
-  qeAuthData: Buffer;
-  pckChainPem: Buffer;
+  qeSignature: Uint8Array;
+  qeAuthData: Uint8Array;
+  pckChainPem: Uint8Array;
 }
 
 const TD_REPORT_LEN = 584;
 const QE_REPORT_LEN = 384;
 
-function take(buffer: Buffer, offset: number, length: number): Buffer {
+function take(buffer: Uint8Array, offset: number, length: number): Uint8Array {
   const end = offset + length;
   if (end > buffer.length) fail("dcap", "truncated quote");
   return buffer.subarray(offset, end);
 }
 
-function u16(buffer: Buffer, offset: number): number {
+function u16(buffer: Uint8Array, offset: number): number {
   if (offset + 2 > buffer.length) fail("dcap", "truncated quote");
-  return buffer.readUInt16LE(offset);
+  return readU16LE(buffer, offset);
 }
 
-function u32(buffer: Buffer, offset: number): number {
+function u32(buffer: Uint8Array, offset: number): number {
   if (offset + 4 > buffer.length) fail("dcap", "truncated quote");
-  return buffer.readUInt32LE(offset);
+  return readU32LE(buffer, offset);
 }
 
-export function parseQuote(quote: Buffer): ParsedQuote {
+export function parseQuote(quote: Uint8Array): ParsedQuote {
   if (quote.length < 48 + TD_REPORT_LEN + 4) fail("dcap", "quote is too small");
   const version = u16(quote, 0);
   const attestationKeyType = u16(quote, 2);
@@ -117,9 +118,9 @@ export function parseQuote(quote: Buffer): ParsedQuote {
   };
 }
 
-function parseTd(body: Buffer): TdReport {
+function parseTd(body: Uint8Array): TdReport {
   let offset = 0;
-  const next = (length: number): Buffer => {
+  const next = (length: number): Uint8Array => {
     const value = body.subarray(offset, offset + length);
     offset += length;
     return value;
@@ -134,7 +135,7 @@ function parseTd(body: Buffer): TdReport {
   const mrConfigId = next(48);
   const mrOwner = next(48);
   const mrOwnerConfig = next(48);
-  const rtmrs = [next(48), next(48), next(48), next(48)] as [Buffer, Buffer, Buffer, Buffer];
+  const rtmrs = [next(48), next(48), next(48), next(48)] as [Uint8Array, Uint8Array, Uint8Array, Uint8Array];
   const reportData = next(64);
   if (offset !== body.length) fail("dcap", "TD report length is wrong");
   return {
@@ -143,14 +144,14 @@ function parseTd(body: Buffer): TdReport {
   };
 }
 
-function parseQe(raw: Buffer): QeReport {
+function parseQe(raw: Uint8Array): QeReport {
   return {
     raw,
-    miscSelect: raw.readUInt32LE(16),
+    miscSelect: readU32LE(raw, 16),
     attributes: raw.subarray(48, 64),
     mrSigner: raw.subarray(128, 160),
-    isvProdId: raw.readUInt16LE(256),
-    isvSvn: raw.readUInt16LE(258),
+    isvProdId: readU16LE(raw, 256),
+    isvSvn: readU16LE(raw, 258),
     reportData: raw.subarray(320, 384),
   };
 }

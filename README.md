@@ -16,7 +16,7 @@ const completion = await client.chat.completions.create({
 });
 ```
 
-Set `APTOS_INFERENCE_API_KEY`. Node.js 22 or newer. The client does not run in browsers.
+Set `APTOS_INFERENCE_API_KEY`. Node.js 22 or newer. The client does not run in browsers. React Native apps import `@aptos-labs/inference-sdk/react-native`, which attests the router and encrypts requests without Node.js APIs.
 
 The usage guide that npm publishes is [`packages/sdk/README.md`](packages/sdk/README.md). It covers options, verification, the AI SDK helper, the routes the router serves, and the errors a caller handles.
 

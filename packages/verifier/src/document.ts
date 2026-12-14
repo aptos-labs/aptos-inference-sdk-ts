@@ -1,4 +1,4 @@
-import { decodeCanonicalBase64, decodeLowerHex, sha256 } from "./bytes.js";
+import { concat, decodeCanonicalBase64, decodeLowerHex, equalBytes, hex, sha256, utf8, utf8Encode } from "./bytes.js";
 import { fail } from "./error.js";
 import { assertJson } from "./json.js";
 
@@ -25,14 +25,14 @@ export interface CollateralEntry {
 
 export interface CheckedDocument {
   cpuFormat: string;
-  quote: Buffer;
-  cryptoMaterial: Buffer;
-  deviceEvidence: Buffer;
+  quote: Uint8Array;
+  cryptoMaterial: Uint8Array;
+  deviceEvidence: Uint8Array;
   tlsPublicKey: string;
   hpkePublicKey: string;
   deviceCount: number;
   collateral: CollateralEntry[];
-  reportData: Buffer;
+  reportData: Uint8Array;
 }
 
 function object(value: unknown, what: string): Record<string, unknown> {
@@ -65,10 +65,7 @@ export function isValidRepo(repo: string): boolean {
 export function checkDocument(bytes: Uint8Array, nonce: Uint8Array): CheckedDocument {
   if (bytes.length > MAX_DOCUMENT_BYTES) fail("envelope", "document exceeds 4 MiB");
   if (nonce.length !== 32) fail("envelope", "nonce must be 32 bytes");
-  const text = Buffer.from(bytes).toString("utf8");
-  if (!Buffer.from(text, "utf8").equals(Buffer.from(bytes))) {
-    fail("encoding", "document is not valid UTF-8");
-  }
+  const text = utf8(bytes, "document");
   const raw = object(assertJson(text, "encoding"), "document");
   only(raw, ["format", "challenge", "cpu_evidence", "crypto_material", "device_evidence", "collateral"], "document");
   if (raw.format !== ATTESTATION_V3) fail("envelope", "unsupported attestation format");
@@ -79,7 +76,7 @@ export function checkDocument(bytes: Uint8Array, nonce: Uint8Array): CheckedDocu
     fail("envelope", "unsupported report data algorithm");
   }
   const nonceHex = stringField(challenge, "nonce", "challenge");
-  if (nonceHex !== Buffer.from(nonce).toString("hex")) fail("envelope", "nonce mismatch");
+  if (nonceHex !== hex(nonce)) fail("envelope", "nonce mismatch");
   decodeLowerHex(nonceHex, "challenge.nonce", 32);
   const claimedReport = decodeLowerHex(
     stringField(challenge, "report_data", "challenge"),
@@ -98,16 +95,16 @@ export function checkDocument(bytes: Uint8Array, nonce: Uint8Array): CheckedDocu
   );
   const cryptoHash = sha256(crypto);
   const deviceHash = sha256(devices);
-  if (hexOf(cryptoHash) !== stringField(endorsed, "crypto_material_hash", "endorsed")) {
+  if (hex(cryptoHash) !== stringField(endorsed, "crypto_material_hash", "endorsed")) {
     fail("envelope", "crypto_material hash mismatch");
   }
-  if (hexOf(deviceHash) !== stringField(endorsed, "device_evidence_hash", "endorsed")) {
+  if (hex(deviceHash) !== stringField(endorsed, "device_evidence_hash", "endorsed")) {
     fail("envelope", "device_evidence hash mismatch");
   }
   const report = reportData(nonce, cryptoHash, deviceHash);
-  if (!report.equals(claimedReport)) fail("envelope", "report data mismatch");
+  if (!equalBytes(report, claimedReport)) fail("envelope", "report data mismatch");
 
-  const cryptoJson = object(assertJson(crypto.toString("utf8"), "encoding"), "crypto_material");
+  const cryptoJson = object(assertJson(utf8(crypto, "crypto_material"), "encoding"), "crypto_material");
   only(cryptoJson, ["format", "items"], "crypto_material");
   if (cryptoJson.format !== CRYPTO_MATERIAL_V1) fail("envelope", "unsupported crypto material format");
   if (!Array.isArray(cryptoJson.items)) fail("envelope", "crypto_material.items is not an array");
@@ -125,7 +122,7 @@ export function checkDocument(bytes: Uint8Array, nonce: Uint8Array): CheckedDocu
   const tls = requiredKey(keys, "tls", TLS_KEY_FORMAT);
   const hpke = requiredKey(keys, "hpke", HPKE_KEY_FORMAT);
 
-  const deviceJson = object(assertJson(devices.toString("utf8"), "encoding"), "device_evidence");
+  const deviceJson = object(assertJson(utf8(devices, "device_evidence"), "encoding"), "device_evidence");
   only(deviceJson, ["format", "items"], "device_evidence");
   if (deviceJson.format !== DEVICE_EVIDENCE_V1) fail("envelope", "unsupported device evidence format");
   if (!Array.isArray(deviceJson.items)) fail("envelope", "device_evidence.items is not an array");
@@ -151,7 +148,7 @@ function requiredKey(
 ): string {
   const item = keys.get(id);
   if (item === undefined || item.format !== format) fail("policy", `missing ${id} key`);
-  return decodeLowerHex(item.data, id, 32).toString("hex");
+  return hex(decodeLowerHex(item.data, id, 32));
 }
 
 function parseCollateral(value: unknown): CollateralEntry[] {
@@ -181,13 +178,7 @@ function parseCollateral(value: unknown): CollateralEntry[] {
   });
 }
 
-function reportData(nonce: Uint8Array, cryptoHash: Buffer, deviceHash: Buffer): Buffer {
-  const hash = sha256(
-    Buffer.concat([Buffer.from(REPORT_DATA_V1), Buffer.from(nonce), cryptoHash, deviceHash]),
-  );
-  return Buffer.concat([hash, Buffer.alloc(32)]);
-}
-
-function hexOf(value: Buffer): string {
-  return value.toString("hex");
+function reportData(nonce: Uint8Array, cryptoHash: Uint8Array, deviceHash: Uint8Array): Uint8Array {
+  const hash = sha256(concat([utf8Encode(REPORT_DATA_V1), nonce, cryptoHash, deviceHash]));
+  return concat([hash, new Uint8Array(32)]);
 }

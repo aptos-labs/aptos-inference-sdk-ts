@@ -1,4 +1,4 @@
-import { webcrypto, X509Certificate } from "node:crypto";
+import { webcrypto } from "node:crypto";
 import { readFileSync } from "node:fs";
 
 import {
@@ -12,6 +12,7 @@ import { describe, expect, it } from "vitest";
 import { checkChain, evaluateTdx, matchQe, readCrl } from "../src/dcap.js";
 import { VerificationError } from "../src/error.js";
 import type { QeReport } from "../src/quote.js";
+import { parseCertificate, pemCertificates, type Certificate } from "../src/x509.js";
 
 interface PcsResponse {
   url: string;
@@ -29,17 +30,16 @@ function response(match: (url: string) => boolean): PcsResponse {
   return responses.find((item) => match(item.url))!;
 }
 
-function issuerChain(item: PcsResponse, name: string): X509Certificate[] {
+function issuerChain(item: PcsResponse, name: string): Certificate[] {
   const value = Object.entries(item.headers).find(([key]) => key.toLowerCase() === name.toLowerCase())![1];
-  const pem = decodeURIComponent(Array.isArray(value) ? value[0]! : value);
-  return pem.match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g)!.map((block) => new X509Certificate(block));
+  return pemCertificates(decodeURIComponent(Array.isArray(value) ? value[0]! : value), "dcap");
 }
 
 describe("Intel CRLs", () => {
   it("reads every revoked serial from the v2 PCK CRL", () => {
     const pck = response((url) => url.includes("/pckcrl"));
     const issuer = issuerChain(pck, "SGX-PCK-CRL-Issuer-Chain")[0]!;
-    const crl = readCrl(Buffer.from(pck.body_base64, "base64"), issuer.publicKey, issuer, corpusNow);
+    const crl = readCrl(Buffer.from(pck.body_base64, "base64"), issuer, corpusNow);
     expect(crl.serials).toHaveLength(57);
     expect(crl.serials).toContain(BigInt("0x6fc34e5023e728923435d61aa4b83c618166ad35"));
   });
@@ -47,7 +47,7 @@ describe("Intel CRLs", () => {
   it("reads the empty root CA CRL", () => {
     const root = response((url) => url.endsWith("IntelSGXRootCA.der"));
     const rootCa = issuerChain(response((url) => url.includes("/pckcrl")), "SGX-PCK-CRL-Issuer-Chain").at(-1)!;
-    const crl = readCrl(Buffer.from(root.body_base64, "base64"), rootCa.publicKey, rootCa, corpusNow);
+    const crl = readCrl(Buffer.from(root.body_base64, "base64"), rootCa, corpusNow);
     expect(crl.serials).toEqual([]);
   });
 });
@@ -83,9 +83,9 @@ async function fixture() {
   });
   return {
     caKeys,
-    ca: new X509Certificate(Buffer.from(ca.rawData)),
+    ca: parseCertificate(new Uint8Array(ca.rawData), "dcap"),
     caName: ca.subject,
-    leaf: new X509Certificate(Buffer.from(leaf.rawData)),
+    leaf: parseCertificate(new Uint8Array(leaf.rawData), "dcap"),
   };
 }
 
@@ -126,7 +126,7 @@ describe("CRL revocation", () => {
       { serialNumber: "0f", revocationDate: new Date(Date.now() - day) },
       { serialNumber: "1a2b3c4d", revocationDate: new Date(Date.now() - day) },
     ]);
-    const crl = readCrl(der, ca.publicKey, ca, now);
+    const crl = readCrl(der, ca, now);
     expect(crl.serials).toEqual([0x0fn, 0x1a2b3c4dn]);
     expectFailure(() => checkChain([leaf], ca, now, [crl]), "certificate is revoked");
   });
@@ -134,12 +134,12 @@ describe("CRL revocation", () => {
   it("accepts a certificate the CRL does not list", async () => {
     const { caKeys, ca, caName, leaf } = await fixture();
     const der = await crlDer(caName, caKeys.privateKey, [{ serialNumber: "0f", revocationDate: new Date(Date.now() - day) }]);
-    expect(() => checkChain([leaf], ca, now, [readCrl(der, ca.publicKey, ca, now)])).not.toThrow();
+    expect(() => checkChain([leaf], ca, now, [readCrl(der, ca, now)])).not.toThrow();
   });
 
   it("accepts a CRL with extensions and no entries", async () => {
     const { caKeys, ca, caName, leaf } = await fixture();
-    const crl = readCrl(await crlDer(caName, caKeys.privateKey, []), ca.publicKey, ca, now);
+    const crl = readCrl(await crlDer(caName, caKeys.privateKey, []), ca, now);
     expect(crl.serials).toEqual([]);
     expect(() => checkChain([leaf], ca, now, [crl])).not.toThrow();
   });
@@ -147,26 +147,26 @@ describe("CRL revocation", () => {
   it("rejects bytes after the CRL", async () => {
     const { caKeys, ca, caName } = await fixture();
     const der = Buffer.concat([await crlDer(caName, caKeys.privateKey, []), Buffer.from([0x00])]);
-    expectFailure(() => readCrl(der, ca.publicKey, ca, now), "trailing bytes after the CRL");
+    expectFailure(() => readCrl(der, ca, now), "trailing bytes after the CRL");
   });
 
   it("rejects an expired CRL", async () => {
     const { caKeys, ca, caName } = await fixture();
     const der = await crlDer(caName, caKeys.privateKey, [], new Date(Date.now() - 1000));
-    expectFailure(() => readCrl(der, ca.publicKey, ca, now), "CRL has expired");
+    expectFailure(() => readCrl(der, ca, now), "CRL has expired");
   });
 
   it("rejects a CRL signed by another key", async () => {
     const { ca, caName } = await fixture();
     const other = await keys();
     const der = await crlDer(caName, other.privateKey, []);
-    expectFailure(() => readCrl(der, ca.publicKey, ca, now), "CRL signature is invalid");
+    expectFailure(() => readCrl(der, ca, now), "CRL signature is invalid");
   });
 
   it("rejects a CRL naming another issuer", async () => {
     const { caKeys, ca } = await fixture();
     const der = await crlDer("CN=Another CA", caKeys.privateKey, []);
-    expectFailure(() => readCrl(der, ca.publicKey, ca, now), "CRL issuer does not match the signer");
+    expectFailure(() => readCrl(der, ca, now), "CRL issuer does not match the signer");
   });
 });
 
@@ -180,7 +180,7 @@ function tcbInfo(platformStatus: string, moduleStatus = "UpToDate"): TcbInfo {
     issue: 0,
     next: 0,
     fmspc: Buffer.alloc(6),
-    eval: 0,
+    eval: 20,
     module: { mrsigner: Buffer.alloc(48), attributes: Buffer.alloc(8), attributesMask: Buffer.alloc(8) },
     identities: [
       {
@@ -248,6 +248,7 @@ describe("TCB status", () => {
         version: 2,
         issue: 0,
         next: 0,
+        eval: 20,
         miscselect: 0,
         miscselectMask: 0,
         attributes: Buffer.alloc(16),

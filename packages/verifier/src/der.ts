@@ -1,3 +1,4 @@
+import { equalBytes, utf8 } from "./bytes.js";
 import { fail } from "./error.js";
 
 export interface Der {
@@ -5,10 +6,10 @@ export interface Der {
   start: number;
   header: number;
   end: number;
-  value: Buffer;
+  value: Uint8Array;
 }
 
-export function parseDer(bytes: Buffer, at = 0): Der {
+export function parseDer(bytes: Uint8Array, at = 0): Der {
   if (at >= bytes.length) fail("encoding", "truncated DER");
   const tag = bytes[at]!;
   if ((tag & 0x1f) === 0x1f) fail("encoding", "long-form DER tags are not accepted");
@@ -33,6 +34,10 @@ export function parseDer(bytes: Buffer, at = 0): Der {
   return { tag, start: at, header, end, value: bytes.subarray(at + header, end) };
 }
 
+export function encoded(parent: Uint8Array, der: Der): Uint8Array {
+  return parent.subarray(der.start, der.end);
+}
+
 const UTF8_STRING = 0x0c;
 const PRINTABLE_STRING = 0x13;
 const IA5_STRING = 0x16;
@@ -41,16 +46,20 @@ const IA5_STRING = 0x16;
  * Reads a certificate extension value as text. Fulcio wraps newer identity
  * fields in a DER string and leaves the older ones as raw bytes.
  */
-export function decodeAsn1String(bytes: Buffer): string {
+export function decodeAsn1String(bytes: Uint8Array): string {
   const tag = bytes[0];
-  if (tag !== UTF8_STRING && tag !== PRINTABLE_STRING && tag !== IA5_STRING) return bytes.toString("utf8");
+  if (tag !== UTF8_STRING && tag !== PRINTABLE_STRING && tag !== IA5_STRING) return utf8(bytes, "extension value");
   const der = parseDer(bytes);
   if (der.end !== bytes.length) fail("encoding", "trailing bytes after a DER string");
-  return der.value.toString("utf8");
+  return utf8(der.value, "extension value");
 }
 
 export function sequence(der: Der): Der[] {
   if (der.tag !== 0x30) fail("encoding", "expected a DER sequence");
+  return children(der);
+}
+
+export function children(der: Der): Der[] {
   const out: Der[] = [];
   let offset = 0;
   while (offset < der.value.length) {
@@ -61,36 +70,50 @@ export function sequence(der: Der): Der[] {
   return out;
 }
 
-export function encodeOid(oid: string): Buffer {
+export function encodeOid(oid: string): Uint8Array {
   const parts = oid.split(".").map((part) => Number(part));
   const first = parts[0];
   const second = parts[1];
   if (first === undefined || second === undefined) fail("encoding", "bad OID");
   const bytes = [first * 40 + second];
   for (const part of parts.slice(2)) {
-    const encoded: number[] = [part & 0x7f];
+    const encodedPart: number[] = [part & 0x7f];
     let rest = part >> 7;
     while (rest > 0) {
-      encoded.push((rest & 0x7f) | 0x80);
+      encodedPart.push((rest & 0x7f) | 0x80);
       rest >>= 7;
     }
-    bytes.push(...encoded.reverse());
+    bytes.push(...encodedPart.reverse());
   }
-  return Buffer.from(bytes);
+  return Uint8Array.from(bytes);
+}
+
+export function decodeOid(bytes: Uint8Array): string {
+  const first = bytes[0] ?? 0;
+  const parts = [Math.floor(first / 40), first % 40];
+  let value = 0;
+  for (const byte of bytes.subarray(1)) {
+    value = (value << 7) | (byte & 0x7f);
+    if ((byte & 0x80) === 0) {
+      parts.push(value);
+      value = 0;
+    }
+  }
+  return parts.join(".");
 }
 
 export function childByOid(items: Der[], oid: string): Der | undefined {
-  const encoded = encodeOid(oid);
+  const wanted = encodeOid(oid);
   for (const item of items) {
     const [name, value] = sequence(item);
-    if (name !== undefined && value !== undefined && name.tag === 0x06 && name.value.equals(encoded)) {
+    if (name !== undefined && value !== undefined && name.tag === 0x06 && equalBytes(name.value, wanted)) {
       return value;
     }
   }
   return undefined;
 }
 
-export function unwrapOctet(der: Der): Buffer {
+export function unwrapOctet(der: Der): Uint8Array {
   if (der.tag !== 0x04) fail("encoding", "expected a DER octet string");
   return der.value;
 }

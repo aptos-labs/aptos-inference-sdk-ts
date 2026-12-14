@@ -1,18 +1,23 @@
-import { verifyDcap, launchInputsAreZero, reportDataMatches } from "./dcap.js";
+import { hex } from "./bytes.js";
+import { launchInputsAreZero, reportDataMatches, verifyCollateral, verifySignatures } from "./dcap.js";
 import {
   checkDocument,
   isValidRepo,
   SIGSTORE_CODE_V1,
   SIGSTORE_HARDWARE_V1,
   TDX_QUOTE_V1,
+  type CollateralEntry,
 } from "./document.js";
-import { fail } from "./error.js";
-import { appraiseTdx } from "./policy.js";
-import { INTEL_SGX_ROOT_CA_DER } from "./intel-root.js";
+import { fail, VerificationError, type Registers } from "./error.js";
+import { appraiseTdx, MINIMUM_EVAL } from "./policy.js";
+import { checkPolicy, matchPolicy, type PolicyMatch, type RouterPolicy } from "./router-policy.js";
 import { verifyCode, verifyHardware, type SigstoreRoots } from "./sigstore.js";
 
 const HARDWARE_REPO = "tinfoilsh/hardware-measurements";
 const PROFILES = ["small_0d_v011"];
+
+export const VERIFICATION_STEPS = ["document", "signatures", "collateral", "tdFields", "measurements"] as const;
+export type VerificationStep = (typeof VERIFICATION_STEPS)[number];
 
 export interface RouterEvidence {
   tlsPublicKey: string;
@@ -23,12 +28,21 @@ export interface RouterEvidence {
   releaseDigest: string;
   releaseTag: string;
   codeMeasurement: { type: string; registers: string[] };
-  tcbStatus: string;
+  tcbStatus: "UpToDate";
+  /** Unix seconds: the earlier `nextUpdate` of the TCB info and the QE identity. */
   collateralExpiresAt: number;
+  /** Lowercase hex FMSPC of the platform. */
+  fmspc: string;
+  /** TCB evaluation data numbers of the signed TCB info and QE identity. */
+  editions: { tcbInfo: number; qeIdentity: number };
+}
+
+export interface PinnedRouterEvidence extends RouterEvidence {
+  matched: PolicyMatch;
 }
 
 export interface VerifyOptions {
-  rootDer?: Buffer;
+  rootDer?: Uint8Array;
   sigstore?: SigstoreRoots;
 }
 
@@ -39,39 +53,100 @@ export function verifyRouterDocument(
   nowSecs: number,
   options: VerifyOptions = {},
 ): RouterEvidence {
+  const steps = stages(bytes, nonce, repo, 0, () => undefined, nowSecs, options);
+  for (;;) {
+    const next = steps.next();
+    if (next.done === true) return next.value.evidence;
+  }
+}
+
+export function* verifyRouterSteps(
+  bytes: Uint8Array,
+  nonce: Uint8Array,
+  policy: RouterPolicy,
+  nowSecs: number,
+  options: VerifyOptions = {},
+): Generator<VerificationStep, PinnedRouterEvidence, void> {
+  yield "document";
+  checkPolicy(policy);
+  const { evidence, matched } = yield* stages(
+    bytes,
+    nonce,
+    policy.repo,
+    policy.editionFloor,
+    (measured) => matchPolicy(policy, measured),
+    nowSecs,
+    options,
+  );
+  return { ...evidence, matched };
+}
+
+function* stages<M>(
+  bytes: Uint8Array,
+  nonce: Uint8Array,
+  repo: string,
+  editionFloor: number,
+  pin: (measured: Registers) => M,
+  nowSecs: number,
+  options: VerifyOptions,
+): Generator<VerificationStep, { evidence: RouterEvidence; matched: M }, void> {
   if (!isValidRepo(repo)) fail("policy", "trusted repository must be owner/name");
   const document = checkDocument(bytes, nonce);
   if (document.cpuFormat !== TDX_QUOTE_V1) fail("policy", "expected a TDX quote");
   if (document.deviceCount !== 0) fail("policy", "the router carries no device evidence");
-  const dcap = verifyDcap(document.quote, document.collateral, nowSecs, options.rootDer ?? INTEL_SGX_ROOT_CA_DER);
-  reportDataMatches(dcap.quote, document.reportData);
-  launchInputsAreZero(dcap.quote.td);
-  if (dcap.tcbStatus !== "UpToDate") fail("tdx", `TCB status ${dcap.tcbStatus} is not UpToDate`);
-  appraiseTdx(dcap.quote.td, dcap.quote.version, dcap.quote.qeVendorId, dcap.evalDataNumber);
+
+  yield "signatures";
+  const signed = verifySignatures(document.quote, document.collateral, nowSecs, options.rootDer);
+  const quote = signed.quote;
+
+  yield "collateral";
+  const dcap = verifyCollateral(signed, nowSecs);
+  const floor = Math.max(MINIMUM_EVAL, editionFloor);
+  for (const [name, edition] of [["TCB info", dcap.editions.tcbInfo], ["QE identity", dcap.editions.qeIdentity]] as const) {
+    if (edition < floor) {
+      throw new VerificationError("policy", `${name} edition ${edition} is below ${floor}`, "edition-below-floor");
+    }
+  }
+
+  yield "tdFields";
+  reportDataMatches(quote, document.reportData);
+  launchInputsAreZero(quote.td);
+  appraiseTdx(quote.td, quote.version, quote.qeVendorId);
+
+  yield "measurements";
+  const measured: Registers = {
+    mrtd: hex(quote.td.mrTd),
+    rtmrs: quote.td.rtmrs.map(hex) as [string, string, string, string],
+  };
   const code = verifyCodeBundle(document.collateral, repo, options.sigstore);
-  const quote = dcap.quote.td;
-  if (code.rtmr1 !== quote.rtmrs[1]!.toString("hex") || code.rtmr2 !== quote.rtmrs[2]!.toString("hex")) {
+  if (code.rtmr1 !== measured.rtmrs[1] || code.rtmr2 !== measured.rtmrs[2]) {
     fail("provenance", "code measurements do not match the quote");
   }
-  const hardware = matchHardware(document.collateral, quote.mrTd.toString("hex"), quote.rtmrs[0]!.toString("hex"), options.sigstore);
+  const hardware = matchHardware(document.collateral, measured.mrtd, measured.rtmrs[0], options.sigstore);
+  const matched = pin(measured);
   return {
-    tlsPublicKey: document.tlsPublicKey,
-    hpkePublicKey: document.hpkePublicKey,
-    mrtd: quote.mrTd.toString("hex"),
-    rtmrs: quote.rtmrs.map((value) => value.toString("hex")) as [string, string, string, string],
-    hardware,
-    releaseDigest: code.digest,
-    releaseTag: code.tag,
-    codeMeasurement: {
-      type: "https://tinfoil.sh/predicate/snp-tdx-multiplatform/v1",
-      registers: [code.snp, code.rtmr1, code.rtmr2],
+    evidence: {
+      tlsPublicKey: document.tlsPublicKey,
+      hpkePublicKey: document.hpkePublicKey,
+      mrtd: measured.mrtd,
+      rtmrs: measured.rtmrs,
+      hardware,
+      releaseDigest: code.digest,
+      releaseTag: code.tag,
+      codeMeasurement: {
+        type: "https://tinfoil.sh/predicate/snp-tdx-multiplatform/v1",
+        registers: [code.snp, code.rtmr1, code.rtmr2],
+      },
+      tcbStatus: dcap.tcbStatus,
+      collateralExpiresAt: dcap.collateralExpiresAt,
+      fmspc: dcap.fmspc,
+      editions: dcap.editions,
     },
-    tcbStatus: dcap.tcbStatus,
-    collateralExpiresAt: dcap.collateralExpiresAt,
+    matched,
   };
 }
 
-function verifyCodeBundle(collateral: ReturnType<typeof checkDocument>["collateral"], repo: string, roots?: SigstoreRoots) {
+function verifyCodeBundle(collateral: CollateralEntry[], repo: string, roots?: SigstoreRoots) {
   const entry = collateral.find((item) => item.role === "reference-values" && item.format === SIGSTORE_CODE_V1);
   if (entry === undefined) fail("provenance", "missing code provenance");
   const claimed = string(entry.data.repo);
@@ -81,12 +156,7 @@ function verifyCodeBundle(collateral: ReturnType<typeof checkDocument>["collater
   return verifyCode(entry.data.sigstore_bundle, repo, tag.length === 0 ? undefined : tag, digest, roots);
 }
 
-function matchHardware(
-  collateral: ReturnType<typeof checkDocument>["collateral"],
-  mrtd: string,
-  rtmr0: string,
-  roots?: SigstoreRoots,
-): string {
+function matchHardware(collateral: CollateralEntry[], mrtd: string, rtmr0: string, roots?: SigstoreRoots): string {
   const entry = collateral.find((item) => item.role === "reference-values" && item.format === SIGSTORE_HARDWARE_V1);
   if (entry === undefined) fail("provenance", "missing hardware measurements");
   if (entry.data.repo !== HARDWARE_REPO) fail("provenance", "unexpected hardware catalog publisher");

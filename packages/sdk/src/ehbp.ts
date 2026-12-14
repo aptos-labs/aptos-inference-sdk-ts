@@ -1,35 +1,26 @@
-import {
-  createCipheriv,
-  createDecipheriv,
-  createHmac,
-  createPrivateKey,
-  createPublicKey,
-  diffieHellman,
-  generateKeyPairSync,
-  type KeyObject,
-} from "node:crypto";
+import { gcm } from "@noble/ciphers/aes.js";
+import { x25519 } from "@noble/curves/ed25519.js";
+import { expand, extract } from "@noble/hashes/hkdf.js";
+import { sha256 } from "@noble/hashes/sha2.js";
 
-import { KeyConfigError } from "./errors.js";
+import { concat } from "./bytes.js";
+import { ChannelError, KeyConfigError } from "./errors.js";
 
 export const ENCAPSULATED_KEY = "ehbp-encapsulated-key";
 export const RESPONSE_NONCE = "ehbp-response-nonce";
-export const USAGE_REQUEST = "x-tinfoil-request-usage-metrics";
-export const USAGE_RESPONSE = "x-tinfoil-usage-metrics";
 export const KEYS_PATH = "/.well-known/hpke-keys";
-
-const PKCS8_PREFIX = Buffer.from("302e020100300506032b656e04220420", "hex");
-const SPKI_PREFIX = Buffer.from("302a300506032b656e032100", "hex");
+/** RFC 9457 problem type of the plaintext 422 a server sends when it cannot open a request. */
+export const KEY_CONFIG_PROBLEM = "urn:ietf:params:ehbp:error:key-config";
 
 const MAX_FRAME = 64 << 20;
-const KEM_SUITE = Buffer.from("4b454d0020", "hex");
-const HPKE_SUITE = Buffer.from("48504b45002000010002", "hex");
-const REQUEST_INFO = Buffer.from("ehbp request");
-const EXPORT_CONTEXT = Buffer.from("ehbp response");
+const KEM_SUITE = Uint8Array.of(0x4b, 0x45, 0x4d, 0x00, 0x20);
+const HPKE_SUITE = Uint8Array.of(0x48, 0x50, 0x4b, 0x45, 0x00, 0x20, 0x00, 0x01, 0x00, 0x02);
+const EMPTY = new Uint8Array(0);
 
 export interface SealedRequest {
   encapsulatedKey: Uint8Array;
   responseSecret: Uint8Array;
-  body: Uint8Array;
+  body: Uint8Array<ArrayBuffer>;
 }
 
 export interface AcceptedRequest {
@@ -38,249 +29,210 @@ export interface AcceptedRequest {
 }
 
 interface Schedule {
-  key: Buffer;
-  nonce: Buffer;
-  responseSecret: Buffer;
+  key: Uint8Array;
+  nonce: Uint8Array;
+  responseSecret: Uint8Array;
 }
 
 /** Reads the single X25519 public key from an `application/ohttp-keys` document. */
 export function parseKeyConfig(bytes: Uint8Array): Uint8Array {
-  const data = Buffer.from(bytes);
-  if (data.length < 1 + 2 + 32 + 2) throw new KeyConfigError("HPKE key configuration is truncated");
-  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
-  const kem = view.getUint16(1);
-  if (kem !== 0x0020) throw new KeyConfigError("HPKE key configuration is not X25519");
-  const publicKey = data.subarray(3, 35);
-  const suitesLength = view.getUint16(35);
-  if (data.length !== 37 + suitesLength) throw new KeyConfigError("HPKE key configuration has trailing data");
+  if (bytes.length < 1 + 2 + 32 + 2) throw new KeyConfigError("HPKE key configuration is truncated");
+  if (uint16(bytes, 1) !== 0x0020) throw new KeyConfigError("HPKE key configuration is not X25519");
+  const suitesLength = uint16(bytes, 35);
+  if (bytes.length !== 37 + suitesLength) throw new KeyConfigError("HPKE key configuration has trailing data");
   if (suitesLength !== 4) throw new KeyConfigError("HPKE key configuration does not advertise one cipher suite");
-  const kdf = view.getUint16(37);
-  const aead = view.getUint16(39);
-  if (kdf !== 0x0001 || aead !== 0x0002) {
+  if (uint16(bytes, 37) !== 0x0001 || uint16(bytes, 39) !== 0x0002) {
     throw new KeyConfigError("HPKE key configuration is not HKDF-SHA256 and AES-256-GCM");
   }
-  return new Uint8Array(publicKey);
+  return bytes.slice(3, 35);
 }
 
-export function sealRequest(publicKey: Uint8Array, plaintext: Uint8Array, ephemeralSecret?: Uint8Array): SealedRequest {
-  const chunks = plaintext.byteLength === 0 ? [] : [plaintext];
-  return sealChunks(publicKey, chunks, ephemeralSecret);
+/** Seals `plaintext` as one frame. `ephemeralSecret` is 32 fresh random bytes. */
+export function sealRequest(publicKey: Uint8Array, plaintext: Uint8Array, ephemeralSecret: Uint8Array): SealedRequest {
+  return sealChunks(publicKey, [plaintext], ephemeralSecret);
 }
 
-export function sealChunks(publicKey: Uint8Array, chunks: readonly Uint8Array[], ephemeralSecret?: Uint8Array): SealedRequest {
-  const schedule = senderSchedule(publicKey, ephemeralSecret);
-  const frames = chunks.filter((chunk) => chunk.byteLength > 0).map((chunk, index) => frame(aesSeal(schedule.key, nonceFor(schedule.nonce, index), Buffer.from(chunk))));
+export function sealChunks(publicKey: Uint8Array, chunks: readonly Uint8Array[], ephemeralSecret: Uint8Array): SealedRequest {
+  if (publicKey.length !== 32) throw new KeyConfigError("HPKE public key must be 32 bytes");
+  if (ephemeralSecret.length !== 32) throw new KeyConfigError("HPKE ephemeral secret must be 32 bytes");
+  const encapsulatedKey = x25519.getPublicKey(ephemeralSecret);
+  const schedule = keySchedule(kemShared(x25519.getSharedSecret(ephemeralSecret, publicKey), concat([encapsulatedKey, publicKey])));
   return {
-    encapsulatedKey: schedule.encapsulatedKey,
+    encapsulatedKey,
     responseSecret: schedule.responseSecret,
-    body: concat(frames),
+    body: sealFrames(schedule.key, schedule.nonce, chunks),
   };
 }
 
 export function acceptRequest(secretKey: Uint8Array, encapsulatedKey: Uint8Array, body: Uint8Array): AcceptedRequest {
-  const schedule = recipientSchedule(secretKey, encapsulatedKey);
-  return {
-    plaintext: openFrames(body, (seq, ciphertext) => aesOpen(schedule.key, nonceFor(schedule.nonce, seq), ciphertext)),
-    responseSecret: schedule.responseSecret,
-  };
+  if (secretKey.length !== 32 || encapsulatedKey.length !== 32) throw new KeyConfigError("HPKE keys must be 32 bytes");
+  const kemContext = concat([encapsulatedKey, x25519.getPublicKey(secretKey)]);
+  const schedule = keySchedule(kemShared(x25519.getSharedSecret(secretKey, encapsulatedKey), kemContext));
+  const opener = new FrameOpener(schedule.key, schedule.nonce);
+  const plaintext = concat(opener.push(body));
+  opener.end();
+  return { plaintext, responseSecret: schedule.responseSecret };
 }
 
-export function sealResponse(responseSecret: Uint8Array, encapsulatedKey: Uint8Array, responseNonce: Uint8Array, chunks: readonly Uint8Array[]): Uint8Array {
+export function sealResponse(responseSecret: Uint8Array, encapsulatedKey: Uint8Array, responseNonce: Uint8Array, chunks: readonly Uint8Array[]): Uint8Array<ArrayBuffer> {
   const { key, nonce } = responseSchedule(responseSecret, encapsulatedKey, responseNonce);
-  const frames = chunks.filter((chunk) => chunk.byteLength > 0).map((chunk, index) => frame(aesSeal(key, nonceFor(nonce, index), Buffer.from(chunk))));
-  return concat(frames);
+  return sealFrames(key, nonce, chunks);
 }
 
 export function openResponse(responseSecret: Uint8Array, encapsulatedKey: Uint8Array, responseNonce: Uint8Array, body: Uint8Array): Uint8Array {
-  const { key, nonce } = responseSchedule(responseSecret, encapsulatedKey, responseNonce);
-  return openFrames(body, (seq, ciphertext) => aesOpen(key, nonceFor(nonce, seq), ciphertext));
+  const opener = responseOpener(responseSecret, encapsulatedKey, responseNonce);
+  const plaintext = concat(opener.push(body));
+  opener.end();
+  return plaintext;
 }
 
-export function decryptResponseStream(
+/** `status` is the response status that frame failures carry. */
+export function responseOpener(
   responseSecret: Uint8Array,
   encapsulatedKey: Uint8Array,
   responseNonce: Uint8Array,
-): TransformStream<Uint8Array, Uint8Array> {
+  status: number | null = null,
+): FrameOpener {
   const { key, nonce } = responseSchedule(responseSecret, encapsulatedKey, responseNonce);
-  let pending = Buffer.alloc(0);
-  let seq = 0;
-  return new TransformStream({
-    transform(chunk, controller) {
-      pending = pending.length === 0 ? Buffer.from(chunk) : Buffer.concat([pending, Buffer.from(chunk)]);
-      while (pending.length >= 4) {
-        const length = pending.readUInt32BE(0);
-        if (length === 0) {
-          pending = pending.subarray(4);
-          continue;
-        }
-        if (length > MAX_FRAME) throw new KeyConfigError("encrypted response frame exceeds 64 MiB");
-        if (pending.length < 4 + length) return;
-        const ciphertext = pending.subarray(4, 4 + length);
-        pending = pending.subarray(4 + length);
-        controller.enqueue(aesOpen(key, nonceFor(nonce, seq), ciphertext));
-        seq += 1;
+  return new FrameOpener(key, nonce, status);
+}
+
+/**
+ * Opens length-prefixed AES-256-GCM frames as bytes arrive, in any split. A failure is raised after the
+ * frames that authenticated before it are returned, and then on every later call. Nothing after a failed
+ * frame is released.
+ */
+export class FrameOpener {
+  private pending: Uint8Array = EMPTY;
+  private sequence = 0;
+  private failure: ChannelError | undefined;
+
+  constructor(
+    private readonly key: Uint8Array,
+    private readonly baseNonce: Uint8Array,
+    private readonly status: number | null = null,
+  ) {}
+
+  /** Frames authenticated so far. */
+  get opened(): number {
+    return this.sequence;
+  }
+
+  get error(): ChannelError | undefined {
+    return this.failure;
+  }
+
+  push(chunk: Uint8Array): Uint8Array[] {
+    if (this.failure !== undefined) throw this.failure;
+    this.pending = this.pending.length === 0 ? chunk : concat([this.pending, chunk]);
+    const out: Uint8Array[] = [];
+    let offset = 0;
+    while (this.failure === undefined && this.pending.length - offset >= 4) {
+      const length = uint32(this.pending, offset);
+      if (length === 0) {
+        offset += 4;
+        continue;
       }
-    },
-    flush() {
-      if (pending.length !== 0) throw new KeyConfigError("encrypted response ended inside a frame");
-    },
+      if (length > MAX_FRAME) {
+        this.failure = new ChannelError("malformed", "encrypted frame exceeds 64 MiB", this.status);
+        break;
+      }
+      if (this.pending.length - offset - 4 < length) break;
+      const ciphertext = this.pending.subarray(offset + 4, offset + 4 + length);
+      try {
+        out.push(gcm(this.key, nonceFor(this.baseNonce, this.sequence)).decrypt(ciphertext));
+      } catch {
+        this.failure = new ChannelError("authentication", "encrypted frame failed authentication", this.status);
+        break;
+      }
+      this.sequence += 1;
+      offset += 4 + length;
+    }
+    if (this.failure !== undefined) {
+      this.pending = EMPTY;
+      if (out.length === 0) throw this.failure;
+      return out;
+    }
+    this.pending = this.pending.slice(offset);
+    return out;
+  }
+
+  /** The body ended. Throws if it ended inside a frame. */
+  end(): void {
+    if (this.failure !== undefined) throw this.failure;
+    if (this.pending.length !== 0) {
+      this.failure = new ChannelError("truncated", "encrypted body ended inside a frame", this.status);
+      throw this.failure;
+    }
+  }
+}
+
+function sealFrames(key: Uint8Array, baseNonce: Uint8Array, chunks: readonly Uint8Array[]): Uint8Array<ArrayBuffer> {
+  const frames = chunks.filter((chunk) => chunk.length > 0);
+  const out = new Uint8Array(frames.reduce((sum, chunk) => sum + 4 + chunk.length + gcm.tagLength, 0));
+  const view = new DataView(out.buffer);
+  let offset = 0;
+  frames.forEach((chunk, index) => {
+    const ciphertext = gcm(key, nonceFor(baseNonce, index)).encrypt(chunk);
+    view.setUint32(offset, ciphertext.length);
+    out.set(ciphertext, offset + 4);
+    offset += 4 + ciphertext.length;
   });
+  return out;
 }
 
-function senderSchedule(publicKey: Uint8Array, ephemeralSecret?: Uint8Array): Schedule & { encapsulatedKey: Uint8Array } {
-  const remote = publicKeyFromRaw(Buffer.from(publicKey));
-  const local = ephemeralSecret === undefined ? generateKeyPairSync("x25519") : { privateKey: privateKeyFromRaw(Buffer.from(ephemeralSecret)), publicKey: createPublicKey(privateKeyFromRaw(Buffer.from(ephemeralSecret))) };
-  const encapsulatedKey = rawPublic(local.publicKey);
-  const dh = diffieHellman({ privateKey: local.privateKey, publicKey: remote });
-  const shared = kemShared(dh, Buffer.concat([encapsulatedKey, rawPublic(remote)]));
-  return { encapsulatedKey, ...keySchedule(shared) };
+function kemShared(dh: Uint8Array, kemContext: Uint8Array): Uint8Array {
+  const prk = labeledExtract(KEM_SUITE, EMPTY, "eae_prk", dh);
+  return labeledExpand(KEM_SUITE, prk, "shared_secret", kemContext, 32);
 }
 
-function recipientSchedule(secretKey: Uint8Array, encapsulatedKey: Uint8Array): Schedule {
-  const local = privateKeyFromRaw(Buffer.from(secretKey));
-  const remote = publicKeyFromRaw(Buffer.from(encapsulatedKey));
-  const dh = diffieHellman({ privateKey: local, publicKey: remote });
-  const shared = kemShared(dh, Buffer.concat([Buffer.from(encapsulatedKey), rawPublic(createPublicKey(local))]));
-  return keySchedule(shared);
-}
-
-function kemShared(dh: Buffer, kemContext: Buffer): Buffer {
-  const prk = labeledExtract(KEM_SUITE, Buffer.alloc(0), Buffer.from("eae_prk"), dh);
-  return labeledExpand(KEM_SUITE, prk, Buffer.from("shared_secret"), kemContext, 32);
-}
-
-function keySchedule(shared: Buffer): Schedule {
-  const pskIdHash = labeledExtract(HPKE_SUITE, Buffer.alloc(0), Buffer.from("psk_id_hash"), Buffer.alloc(0));
-  const infoHash = labeledExtract(HPKE_SUITE, Buffer.alloc(0), Buffer.from("info_hash"), REQUEST_INFO);
-  const context = Buffer.concat([Buffer.from([0]), pskIdHash, infoHash]);
-  const secret = labeledExtract(HPKE_SUITE, shared, Buffer.from("secret"), Buffer.alloc(0));
+function keySchedule(shared: Uint8Array): Schedule {
+  const pskIdHash = labeledExtract(HPKE_SUITE, EMPTY, "psk_id_hash", EMPTY);
+  const infoHash = labeledExtract(HPKE_SUITE, EMPTY, "info_hash", ascii("ehbp request"));
+  const context = concat([Uint8Array.of(0), pskIdHash, infoHash]);
+  const secret = labeledExtract(HPKE_SUITE, shared, "secret", EMPTY);
+  const exporterSecret = labeledExpand(HPKE_SUITE, secret, "exp", context, 32);
   return {
-    key: labeledExpand(HPKE_SUITE, secret, Buffer.from("key"), context, 32),
-    nonce: labeledExpand(HPKE_SUITE, secret, Buffer.from("base_nonce"), context, 12),
-    responseSecret: hpkeExport(labeledExpand(HPKE_SUITE, secret, Buffer.from("exp"), context, 32)),
+    key: labeledExpand(HPKE_SUITE, secret, "key", context, 32),
+    nonce: labeledExpand(HPKE_SUITE, secret, "base_nonce", context, 12),
+    responseSecret: labeledExpand(HPKE_SUITE, exporterSecret, "sec", ascii("ehbp response"), 32),
   };
 }
 
-function hpkeExport(exporterSecret: Buffer): Buffer {
-  return labeledExpand(HPKE_SUITE, exporterSecret, Buffer.from("sec"), EXPORT_CONTEXT, 32);
-}
-
-function responseSchedule(responseSecret: Uint8Array, encapsulatedKey: Uint8Array, responseNonce: Uint8Array): { key: Buffer; nonce: Buffer } {
-  if (responseSecret.byteLength !== 32 || encapsulatedKey.byteLength !== 32 || responseNonce.byteLength !== 32) {
+function responseSchedule(responseSecret: Uint8Array, encapsulatedKey: Uint8Array, responseNonce: Uint8Array): { key: Uint8Array; nonce: Uint8Array } {
+  if (responseSecret.length !== 32 || encapsulatedKey.length !== 32 || responseNonce.length !== 32) {
     throw new KeyConfigError("EHBP response key material has the wrong length");
   }
-  const salt = Buffer.concat([Buffer.from(encapsulatedKey), Buffer.from(responseNonce)]);
-  const prk = extract(salt, Buffer.from(responseSecret));
-  return { key: expand(prk, Buffer.from("key"), 32), nonce: expand(prk, Buffer.from("nonce"), 12) };
+  const prk = extract(sha256, responseSecret, concat([encapsulatedKey, responseNonce]));
+  return { key: expand(sha256, prk, ascii("key"), 32), nonce: expand(sha256, prk, ascii("nonce"), 12) };
 }
 
-function labeledExtract(suite: Buffer, salt: Buffer, label: Buffer, ikm: Buffer): Buffer {
-  return extract(salt, Buffer.concat([Buffer.from("HPKE-v1"), suite, label, ikm]));
+function labeledExtract(suite: Uint8Array, salt: Uint8Array, label: string, ikm: Uint8Array): Uint8Array {
+  return extract(sha256, concat([ascii("HPKE-v1"), suite, ascii(label), ikm]), salt);
 }
 
-function labeledExpand(suite: Buffer, prk: Buffer, label: Buffer, info: Buffer, length: number): Buffer {
-  const labeled = Buffer.concat([uint16(length), Buffer.from("HPKE-v1"), suite, label, info]);
-  return expand(prk, labeled, length);
+function labeledExpand(suite: Uint8Array, prk: Uint8Array, label: string, info: Uint8Array, length: number): Uint8Array {
+  return expand(sha256, prk, concat([Uint8Array.of(length >> 8, length & 0xff), ascii("HPKE-v1"), suite, ascii(label), info]), length);
 }
 
-function extract(salt: Buffer, ikm: Buffer): Buffer {
-  return createHmac("sha256", salt.byteLength === 0 ? Buffer.alloc(32) : salt).update(ikm).digest();
-}
-
-function expand(prk: Buffer, info: Buffer, length: number): Buffer {
-  const blocks: Buffer[] = [];
-  let previous = Buffer.alloc(0);
-  let offset = 0;
-  for (let counter = 1; offset < length; counter += 1) {
-    previous = createHmac("sha256", prk).update(Buffer.concat([previous, info, Buffer.from([counter])])).digest();
-    blocks.push(previous);
-    offset += previous.byteLength;
-  }
-  return Buffer.concat(blocks).subarray(0, length);
-}
-
-function aesSeal(key: Buffer, nonce: Buffer, plaintext: Buffer): Buffer {
-  const cipher = createCipheriv("aes-256-gcm", key, nonce);
-  return Buffer.concat([cipher.update(plaintext), cipher.final(), cipher.getAuthTag()]);
-}
-
-function aesOpen(key: Buffer, nonce: Buffer, ciphertext: Buffer): Uint8Array {
-  if (ciphertext.byteLength < 16) throw new KeyConfigError("encrypted frame is shorter than its authentication tag");
-  const tag = ciphertext.subarray(ciphertext.byteLength - 16);
-  const body = ciphertext.subarray(0, ciphertext.byteLength - 16);
-  const decipher = createDecipheriv("aes-256-gcm", key, nonce);
-  decipher.setAuthTag(tag);
-  try {
-    return new Uint8Array(Buffer.concat([decipher.update(body), decipher.final()]));
-  } catch {
-    throw new KeyConfigError("encrypted frame failed authentication");
-  }
-}
-
-function nonceFor(base: Buffer, seq: number): Buffer {
-  const nonce = Buffer.from(base);
-  let value = BigInt(seq);
-  for (let i = 0; i < 8; i += 1) {
-    const index = nonce.byteLength - 1 - i;
-    nonce[index] = (nonce[index] ?? 0) ^ Number(value & 0xffn);
-    value >>= 8n;
+function nonceFor(base: Uint8Array, sequence: number): Uint8Array {
+  const nonce = base.slice();
+  let value = sequence;
+  for (let i = nonce.length - 1; value > 0; i -= 1) {
+    nonce[i] = nonce[i]! ^ (value % 256);
+    value = Math.floor(value / 256);
   }
   return nonce;
 }
 
-function openFrames(body: Uint8Array, open: (seq: number, ciphertext: Buffer) => Uint8Array): Uint8Array {
-  const data = Buffer.from(body);
-  const parts: Uint8Array[] = [];
-  let offset = 0;
-  let seq = 0;
-  while (offset < data.byteLength) {
-    if (offset + 4 > data.byteLength) throw new KeyConfigError("encrypted body ended inside a frame");
-    const length = data.readUInt32BE(offset);
-    offset += 4;
-    if (length === 0) continue;
-    if (length > MAX_FRAME) throw new KeyConfigError("encrypted frame exceeds 64 MiB");
-    if (offset + length > data.byteLength) throw new KeyConfigError("encrypted body ended inside a frame");
-    parts.push(open(seq, data.subarray(offset, offset + length)));
-    offset += length;
-    seq += 1;
-  }
-  return concat(parts);
+function ascii(text: string): Uint8Array {
+  return Uint8Array.from(text, (char) => char.charCodeAt(0));
 }
 
-function frame(ciphertext: Buffer): Uint8Array {
-  const out = Buffer.alloc(4 + ciphertext.byteLength);
-  out.writeUInt32BE(ciphertext.byteLength, 0);
-  ciphertext.copy(out, 4);
-  return out;
+function uint16(bytes: Uint8Array, offset: number): number {
+  return (bytes[offset]! << 8) | bytes[offset + 1]!;
 }
 
-function concat(parts: readonly Uint8Array[]): Uint8Array {
-  const out = Buffer.alloc(parts.reduce((sum, part) => sum + part.byteLength, 0));
-  let offset = 0;
-  for (const part of parts) {
-    Buffer.from(part).copy(out, offset);
-    offset += part.byteLength;
-  }
-  return out;
-}
-
-function uint16(value: number): Buffer {
-  const out = Buffer.alloc(2);
-  out.writeUInt16BE(value, 0);
-  return out;
-}
-
-function rawPublic(key: KeyObject): Buffer {
-  const der = key.export({ type: "spki", format: "der" });
-  return der.subarray(der.byteLength - 32);
-}
-
-function publicKeyFromRaw(raw: Buffer): KeyObject {
-  if (raw.byteLength !== 32) throw new KeyConfigError("HPKE public key must be 32 bytes");
-  return createPublicKey({ key: Buffer.concat([SPKI_PREFIX, raw]), format: "der", type: "spki" });
-}
-
-function privateKeyFromRaw(raw: Buffer): KeyObject {
-  if (raw.byteLength !== 32) throw new KeyConfigError("HPKE private key must be 32 bytes");
-  return createPrivateKey({ key: Buffer.concat([PKCS8_PREFIX, raw]), format: "der", type: "pkcs8" });
+function uint32(bytes: Uint8Array, offset: number): number {
+  return ((bytes[offset]! << 24) | (bytes[offset + 1]! << 16) | (bytes[offset + 2]! << 8) | bytes[offset + 3]!) >>> 0;
 }

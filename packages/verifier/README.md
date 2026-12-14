@@ -2,7 +2,7 @@
 
 `@aptos-labs/inference-verifier` verifies attestation documents from the Aptos confidential inference router. It validates Intel TDX evidence, signed release provenance, and hardware measurements using the collateral included in the document and the package's bundled trust roots. Verification runs locally without contacting Intel, GitHub, Sigstore, or the attestation collateral service (ATC).
 
-The package is implemented in TypeScript, is distributed as an ECMAScript module (ESM), and requires Node.js 22 or later. Browser runtimes are not supported.
+The package is implemented in TypeScript and is distributed as an ECMAScript module (ESM). It imports no Node.js built-in module and does not use `Buffer` or Web Crypto. Cryptography comes from `@noble/curves` and `@noble/hashes`, so the verifier runs on Node.js 22 or later and in React Native.
 
 ## Installation
 
@@ -38,7 +38,34 @@ The function is synchronous and returns a `RouterEvidence` object after all chec
 
 Generate a fresh random nonce for each attestation request and retain it for verification. The repository and verification time come from the caller's configuration and clock; the document does not establish those trusted inputs.
 
-To require a specific release, compare `evidence.releaseTag` or `evidence.releaseDigest` with the expected value after verification. The SDK compares the tag when `configRepo` includes an `@tag` suffix, and compares the digest when `releaseDigests` is set.
+To require a specific release, compare `evidence.releaseTag` or `evidence.releaseDigest` with the expected value after verification, or verify under a `RouterPolicy`. The SDK compares the tag when `configRepo` includes an `@tag` suffix, and compares the digest when `releaseDigests` is set.
+
+## Verifying under a policy
+
+`verifyRouterSteps(bytes, nonce, policy, nowSecs)` runs the same checks with a `RouterPolicy` applied. It returns a generator. Each `next()` call returns the name of the next step before that step runs, and the final call returns `PinnedRouterEvidence`. A `VerificationError` thrown by `next()` belongs to the step returned last. `VERIFICATION_STEPS` lists the steps in order: `document`, `signatures`, `collateral`, `tdFields`, and `measurements`.
+
+```ts
+import { verifyRouterSteps } from "@aptos-labs/inference-verifier";
+
+const steps = verifyRouterSteps(bytes, nonce, policy, Math.floor(Date.now() / 1000));
+let next = steps.next();
+while (!next.done) {
+  console.log("running", next.value);
+  next = steps.next();
+}
+console.log(next.value.matched);
+```
+
+A policy only narrows what the verifier accepts:
+
+| Field | Description |
+| --- | --- |
+| `repo` | Trusted GitHub repository in `owner/repo` format. |
+| `editionFloor` | Lowest TCB evaluation data number accepted for both the TCB info and the QE identity. The verifier's minimum of 19 still applies. |
+| `releases` | Accepted `{ tag, rtmr1, rtmr2 }` pairs. RTMR1 and RTMR2 must both match one entry. |
+| `entries` | Accepted `{ name, mrtd, rtmr0 }` pairs. MRTD and RTMR0 must both match one entry. |
+
+Registers are 96 lowercase hexadecimal characters. `tag` and `name` are labels. They are not compared to the attested tag or the catalog name, and `PinnedRouterEvidence.matched` returns them as `{ release, entry }`.
 
 ## Verification policy
 
@@ -46,6 +73,7 @@ The verifier accepts Intel TDX quote version 4 for the router's GPU-less `small_
 
 - The document structure and the quote's binding to the request nonce, TLS key fingerprint, and HPKE key.
 - Intel DCAP signatures, certificate chains, revocation lists, and collateral validity, with an `UpToDate` trusted computing base (TCB) status.
+- A TCB evaluation data number of at least 19 on both the TCB info and the QE identity.
 - The required TDX module measurements, security versions, attributes, and zero-valued RTMR3.
 - Sigstore release provenance from a GitHub-hosted Actions workflow on a tag in the trusted repository, with RTMR1 and RTMR2 matching the quote.
 - A signed hardware catalog from `tinfoilsh/hardware-measurements`, with MRTD and RTMR0 matching the accepted profile.
@@ -68,12 +96,14 @@ The package exports the `RouterEvidence` type with the following fields:
 | `codeMeasurement` | Measurement predicate type and register values from the signed code provenance, ordered as SNP, RTMR1, and RTMR2. |
 | `tcbStatus` | Verified Intel TCB status. Successful verification requires `UpToDate`. |
 | `collateralExpiresAt` | Earlier of the Intel TCB information and quoting enclave identity `nextUpdate` timestamps, in Unix seconds. |
+| `fmspc` | The platform's FMSPC, represented as lowercase hexadecimal. |
+| `editions` | TCB evaluation data numbers of the signed TCB information (`tcbInfo`) and quoting enclave identity (`qeIdentity`). |
 
 The caller is responsible for comparing `tlsPublicKey` with the SPKI fingerprint of the TLS connection that delivered the document, and for enforcing that pin on subsequent connections while retaining normal certificate and hostname validation. The verifier does not manage connections or cached sessions. Certificate and revocation-list expiry are checked during verification; they are not included in `collateralExpiresAt`.
 
 ## Error handling
 
-Validation failures raise `VerificationError`, which the package exports alongside the `VerificationCategory` type. The error's `message` describes the failure, and its `category` identifies the failed check:
+Validation failures raise `VerificationError`, which the package exports alongside the `VerificationCategory` and `VerificationCode` types. The error's `message` describes the failure, and its `category` identifies the failed check:
 
 | Category | Description |
 | --- | --- |
@@ -83,3 +113,5 @@ Validation failures raise `VerificationError`, which the package exports alongsi
 | `tdx` | TDX measurements, attributes, security versions, or TCB status fail the required policy. |
 | `provenance` | Missing or invalid Sigstore evidence, an unexpected publisher, or code measurements that do not match the quote. |
 | `policy` | Unsupported repository format, CPU or device evidence, missing required keys, or an unrecognized hardware profile. |
+
+`code` is a stable reason a caller can branch on: `edition-below-floor`, `release-not-pinned`, `hardware-not-pinned`, or `verification-failed` for every other failure. For the two pin failures, `measured` holds the verified `mrtd` and `rtmrs`. It is `null` otherwise.

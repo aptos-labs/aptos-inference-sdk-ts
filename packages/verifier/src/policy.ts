@@ -1,11 +1,12 @@
-import { zero } from "./bytes.js";
+import { equalBytes, fromCheckedHex, hex, zero } from "./bytes.js";
 import { fail } from "./error.js";
 import type { TdReport } from "./quote.js";
 
-const MINIMUM_EVAL = 19;
+export const MINIMUM_EVAL = 19;
 const MINIMUM_SVN = [3, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-const TD_ATTRIBUTES = Buffer.from("0000001000000000", "hex");
-const XFAM = Buffer.from("e702060000000000", "hex");
+const TD_ATTRIBUTES = fromCheckedHex("0000001000000000");
+const XFAM = fromCheckedHex("e702060000000000");
+const INTEL_VENDOR = fromCheckedHex("939a7233f79c4ca9940a0db3957f0607");
 const MRSEAMS = new Set([
   "476a2997c62bccc78370913d0a80b956e3721b24272bc66c4d6307ced4be2865c40e26afac75f12df3425b03eb59ea7c",
   "7bf063280e94fb051f5dd7b1fc59ce9aac42bb961df8d44b709c9b0ff87a7b4df648657ba6d1189589feab1d5a3c9a9d",
@@ -15,19 +16,16 @@ const MRSEAMS = new Set([
   "aef4ed3e686fe6cf44c9a8d1cc63105443b558ac4f40c282abf78271e9a4586c50408c8584c7b43fd21edb736700ba5f",
 ]);
 
-export function appraiseTdx(td: TdReport, version: number, vendor: Buffer, evalData: number): void {
+export function appraiseTdx(td: TdReport, version: number, vendor: Uint8Array): void {
   if (version !== 4) fail("tdx", `unsupported TDX quote version ${version}`);
-  if (!vendor.equals(Buffer.from("939a7233f79c4ca9940a0db3957f0607", "hex"))) {
-    fail("tdx", "unexpected QE vendor ID");
-  }
-  if (evalData < MINIMUM_EVAL) fail("tdx", `TCB evaluation data number ${evalData} is below ${MINIMUM_EVAL}`);
+  if (!equalBytes(vendor, INTEL_VENDOR)) fail("tdx", "unexpected QE vendor ID");
   for (let i = 0; i < MINIMUM_SVN.length; i += 1) {
     if (td.teeTcbSvn[i]! < MINIMUM_SVN[i]!) {
       fail("tdx", `TEE TCB SVN component ${i} is below the minimum`);
     }
   }
-  if (!MRSEAMS.has(td.mrSeam.toString("hex"))) fail("tdx", "TDX module measurement is not accepted");
-  if (!td.tdAttributes.equals(TD_ATTRIBUTES)) fail("tdx", "TD_ATTRIBUTES mismatch");
-  if (!td.xfam.equals(XFAM)) fail("tdx", "XFAM mismatch");
+  if (!MRSEAMS.has(hex(td.mrSeam))) fail("tdx", "TDX module measurement is not accepted");
+  if (!equalBytes(td.tdAttributes, TD_ATTRIBUTES)) fail("tdx", "TD_ATTRIBUTES mismatch");
+  if (!equalBytes(td.xfam, XFAM)) fail("tdx", "XFAM mismatch");
   if (!zero(td.rtmrs[3]!)) fail("tdx", "RTMR3 must be zero");
 }
