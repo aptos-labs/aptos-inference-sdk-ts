@@ -157,7 +157,9 @@ function decrypted(source: ByteReader, opener: FrameOpener, buffered: Uint8Array
       let ended = false;
       let cancelled = false;
       let failure: { reason: unknown } | undefined;
+      const failed = () => failure;
       const stop = async (reason: unknown): Promise<void> => {
+        if (failure !== undefined) return;
         failure = { reason };
         queue.length = 0;
         await source.cancel(reason).catch(() => undefined);
@@ -182,6 +184,8 @@ function decrypted(source: ByteReader, opener: FrameOpener, buffered: Uint8Array
               continue;
             }
             if (cancelled) return { done: true };
+            const stoppedWhileReading = failed();
+            if (stoppedWhileReading !== undefined) throw stoppedWhileReading.reason;
             try {
               if (next.done) {
                 opener.end();

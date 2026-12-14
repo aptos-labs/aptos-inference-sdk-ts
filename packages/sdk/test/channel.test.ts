@@ -187,6 +187,31 @@ describe("channel.request", () => {
     }
   });
 
+  it("keeps the first failure when reads overlap, and releases no frame after it", async () => {
+    const first = new Error("A");
+    const second = new Error("B");
+    const handler: Handler = (request) => {
+      let frames: Uint8Array[] = [];
+      const sealed = encrypted(200, [text("one"), text("two"), text("three")], (body) => (frames = [body.subarray(0, 23), body.subarray(23, 46), body.subarray(46)]))(request);
+      const later = (settle: () => void) => new Promise<void>((resolve) => setTimeout(resolve, 5)).then(settle);
+      const steps: (() => Promise<{ done: boolean; value?: Uint8Array }>)[] = [
+        async () => ({ done: false, value: frames[0]! }),
+        () => later(() => Promise.reject(first)).then(() => ({ done: true })),
+        () => later(() => undefined).then(() => later(() => Promise.reject(second))).then(() => ({ done: true })),
+        async () => ({ done: false, value: frames[1]! }),
+      ];
+      const reader = { read: () => steps.shift()!(), cancel: async () => undefined };
+      return { ...sealed, body: { getReader: () => reader } };
+    };
+    const response = await channel(handler).opened.request(post());
+    const body = response.body!.getReader();
+    expect(new TextDecoder().decode((await body.read()).value)).toBe("one");
+    const overlapping = [body.read(), body.read()];
+    await expect(overlapping[0]).rejects.toBe(first);
+    await expect(overlapping[1]).rejects.toBe(first);
+    await expect(body.read()).rejects.toBe(first);
+  });
+
   it("fails a body that ends inside a frame as truncated", async () => {
     const cut = (body: Uint8Array) => [body.subarray(0, body.length - 1)];
     const response = await channel(encrypted(200, [text("first"), text("second")], cut)).opened.request(post());
