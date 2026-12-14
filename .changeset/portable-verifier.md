@@ -8,4 +8,4 @@ Add `verifyRouterSteps` and `RouterPolicy`. A policy requires RTMR1 and RTMR2 to
 
 The QE identity edition must now meet the minimum of 19 that already applied to the TCB info.
 
-Export `./package.json` so applications can read the installed version.
+Export `./package.json` so applications can read the installed version. The main entry now also resolves for `require` and other non-`import` conditions, so CommonJS tools such as Jest can load it.
