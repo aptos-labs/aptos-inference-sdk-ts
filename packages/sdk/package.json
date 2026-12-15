@@ -41,6 +41,10 @@
       "types": "./dist/ehbp.d.ts",
       "default": "./dist/ehbp.js"
     },
+    "./sse": {
+      "types": "./dist/sse.d.ts",
+      "default": "./dist/sse.js"
+    },
     "./package.json": "./package.json"
   },
   "scripts": {

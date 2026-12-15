@@ -10,6 +10,7 @@ describe("README", () => {
   it.each([
     ["React Native", "/expo-crypto.d.ts", 'declare module "expo-crypto" { export function getRandomBytes(byteCount: number): Uint8Array; }'],
     ["Browser", "/inputs.d.ts", 'declare const policy: import("@aptos-labs/inference-sdk/browser").RouterPolicy;\ndeclare const token: string;'],
+    ["Server-sent events", "/inputs.d.ts", 'declare const response: import("@aptos-labs/inference-sdk/browser").ByteResponse;'],
   ])("has a %s example that compiles with the DOM library", (section, name, declaration) => {
     const readme = readFileSync(source("../README.md"), "utf8");
     const example = /```ts\n([\s\S]*?)```/.exec(readme.slice(readme.indexOf(`## ${section}`)))![1]!;
@@ -31,6 +32,7 @@ describe("README", () => {
       paths: {
         "@aptos-labs/inference-sdk/browser": [source("../src/browser.ts")],
         "@aptos-labs/inference-sdk/react-native": [source("../src/react-native.ts")],
+        "@aptos-labs/inference-sdk/sse": [source("../src/sse.ts")],
         "@aptos-labs/inference-verifier": [source("../../verifier/src/index.ts")],
       },
     };
