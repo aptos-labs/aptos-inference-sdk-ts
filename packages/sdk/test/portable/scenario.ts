@@ -1,5 +1,5 @@
-import { sealRequest, sealResponse } from "../../src/ehbp.js";
-import { attest, verifyRecording, type ByteRequest, type ByteResponse, type RouterPolicy, type StepEvent } from "../../src/react-native.js";
+import { sealRequest, sealResponse } from "@aptos-labs/inference-sdk/ehbp";
+import { attest, verifyRecording, type ByteRequest, type ByteResponse, type RouterPolicy, type StepEvent } from "@aptos-labs/inference-sdk/react-native";
 
 export interface Input {
   origin: string;

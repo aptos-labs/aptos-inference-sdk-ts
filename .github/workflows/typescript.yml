@@ -1,0 +1,86 @@
+name: TypeScript
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  merge_group:
+
+permissions: {}
+
+concurrency:
+  group: typescript-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Build, typecheck and test (Node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ["22", "24"]
+    env:
+      MISE_NODE_VERSION: ${{ matrix.node }}
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup tools
+        uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
+        with:
+          cache_key_prefix: mise-node-${{ matrix.node }}
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build packages
+        run: pnpm build
+
+      - name: Typecheck packages
+        run: pnpm typecheck
+
+      - name: Test packages
+        run: pnpm test
+
+  hermes:
+    name: React Native entry on Hermes v0.13.0
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup tools
+        uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build packages
+        run: pnpm build
+
+      - name: Install Hermes v0.13.0
+        env:
+          HERMES_URL: https://github.com/meta/hermes/releases/download/v0.13.0/hermes-cli-linux.tar.gz
+          HERMES_SHA256: aead6eb0b8f563bb022354352eae32dad96c933330b6c1941b6db17674ca68ae
+        run: |
+          curl --fail --silent --show-error --location --output "$RUNNER_TEMP/hermes.tar.gz" "$HERMES_URL"
+          echo "$HERMES_SHA256  $RUNNER_TEMP/hermes.tar.gz" | sha256sum --check --strict
+          mkdir "$RUNNER_TEMP/hermes"
+          tar -xzf "$RUNNER_TEMP/hermes.tar.gz" -C "$RUNNER_TEMP/hermes"
+
+      - name: Run the portable scenario on Hermes
+        env:
+          HERMES: ${{ runner.temp }}/hermes/hermes
+        run: pnpm --filter @aptos-labs/inference-sdk test:hermes
