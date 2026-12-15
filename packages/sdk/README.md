@@ -234,13 +234,14 @@ Every check also carries `recording`, a JSON-safe record of what arrived: the or
 
 ### Channel
 
-`channel.request({ path, method, headers, body, signal })` sends one request to `origin + path` and returns the same response shape as `fetch`.
+`channel.request({ path, method, headers, body, signal, onAttempt })` sends one request to `origin + path` and returns the same response shape as `fetch`.
 
 - A request without a body, such as `GET /v1/models`, goes out unchanged, and its response comes back unchanged.
 - A non-empty body is sealed to the attested HPKE key with a fresh ephemeral key. The response body is decrypted as frames authenticate. Status and headers are kept, except `content-length`. `request` resolves only after the first frame authenticates.
 - The caller sets `Authorization`. The SDK never resends a request.
 - `channel.expiresAt` is the earlier of the collateral expiry and one hour after the attestation started, in milliseconds.
 - Errors that `fetch` or the body reader throw reach the caller unchanged.
+- If you set `onAttempt`, the SDK calls it once when `fetch` settles, before the SDK checks the response. A response gives `{ kind: "response", status, backendHost }`. `backendHost` is the value of the `Tinfoil-Enclave` response header, with the name matched in any case, or `null` when the response has no such header. A rejected `fetch`, an abort included, gives `{ kind: "network-error" }`. A request that fails before anything is sent reports nothing. If `onAttempt` throws, `request` rejects with that error, and the SDK cancels the response body.
 
 Other failures throw `ChannelError`, a `KeyConfigError` with a `code` and a `status`. `status` is the status of the response the failure came from, or `null` when nothing was sent:
 

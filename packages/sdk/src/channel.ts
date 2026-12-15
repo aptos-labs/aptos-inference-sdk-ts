@@ -36,6 +36,9 @@ export interface ByteResponse {
 /** Sends one request. It must not follow redirects. */
 export type ByteFetch<Signal extends AbortSignalLike = AbortSignalLike> = (request: ByteRequest<Signal>) => Promise<ByteResponse>;
 
+/** How the fetch of one `channel.request` settled. `backendHost` is the `Tinfoil-Enclave` response header, or null. */
+export type RequestAttempt = { kind: "response"; status: number; backendHost: string | null } | { kind: "network-error" };
+
 export interface ChannelRequest<Signal extends AbortSignalLike = AbortSignalLike> {
   /** Origin-relative path, such as `/v1/chat/completions`. */
   path: string;
@@ -44,6 +47,8 @@ export interface ChannelRequest<Signal extends AbortSignalLike = AbortSignalLike
   /** Sealed to the attested key when non-empty. Absent or empty, the request and its response are plaintext. */
   body?: Uint8Array;
   signal: Signal;
+  /** Called once when the fetch settles, before the SDK checks the response. If it throws, the request rejects with that error. */
+  onAttempt?: (attempt: RequestAttempt) => void;
 }
 
 export interface Channel<Signal extends AbortSignalLike = AbortSignalLike> {
@@ -65,6 +70,7 @@ export interface ChannelOptions<Signal extends AbortSignalLike> {
 }
 
 const PATH = /^\/(?!\/)[^\\#\s\x00-\x1f\x7f-\uffff]*$/;
+const ENCLAVE = "tinfoil-enclave";
 const MAX_PROBLEM = 64 * 1024;
 
 export function openChannel<Signal extends AbortSignalLike>(options: ChannelOptions<Signal>): Channel<Signal> {
@@ -88,13 +94,13 @@ async function send<Signal extends AbortSignalLike>(options: ChannelOptions<Sign
   const url = options.origin + request.path;
   const plaintext = request.body;
   if (plaintext === undefined || plaintext.length === 0) {
-    const response = await options.fetch({ url, method: request.method, headers, signal: request.signal });
+    const response = await attempt(options.fetch, { url, method: request.method, headers, signal: request.signal }, request.onAttempt);
     await refuseRedirect(response, url);
     return response;
   }
   const sealed = sealRequest(options.publicKey, plaintext, options.randomBytes(32));
   headers[ENCAPSULATED_KEY] = hex(sealed.encapsulatedKey);
-  const response = await options.fetch({ url, method: request.method, headers, body: sealed.body, signal: request.signal });
+  const response = await attempt(options.fetch, { url, method: request.method, headers, body: sealed.body, signal: request.signal }, request.onAttempt);
   await refuseRedirect(response, url);
   const nonces = response.headers.filter(([name]) => name.toLowerCase() === RESPONSE_NONCE);
   if (nonces.length === 0) {
@@ -123,6 +129,29 @@ async function send<Signal extends AbortSignalLike>(options: ChannelOptions<Sign
     url: response.url,
     body: decrypted(reader, opener, first),
   };
+}
+
+async function attempt<Signal extends AbortSignalLike>(
+  fetch: ByteFetch<Signal>,
+  request: ByteRequest<Signal>,
+  observe: ((attempt: RequestAttempt) => void) | undefined,
+): Promise<ByteResponse> {
+  let response: ByteResponse;
+  try {
+    response = await fetch(request);
+  } catch (error) {
+    observe?.({ kind: "network-error" });
+    throw error;
+  }
+  if (observe === undefined) return response;
+  const backendHost = response.headers.find(([name]) => name.toLowerCase() === ENCLAVE)?.[1] ?? null;
+  try {
+    observe({ kind: "response", status: response.status, backendHost });
+  } catch (error) {
+    await discard(response);
+    throw error;
+  }
+  return response;
 }
 
 async function refuseRedirect(response: ByteResponse, url: string): Promise<void> {
