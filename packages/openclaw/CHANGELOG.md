@@ -1,5 +1,17 @@
 # @aptos-labs/inference-openclaw
 
+## 0.1.2
+
+### Patch Changes
+
+- Updated dependencies [01daf19]
+- Updated dependencies [586fced]
+- Updated dependencies [40aaa79]
+- Updated dependencies [32570b3]
+- Updated dependencies [32570b3]
+  - @aptos-labs/inference-sdk@0.6.0
+  - @aptos-labs/inference-proxy@0.1.2
+
 ## 0.1.1
 
 ### Patch Changes
