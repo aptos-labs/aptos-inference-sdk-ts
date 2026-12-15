@@ -40,14 +40,24 @@ export function checkPolicy(policy: RouterPolicy): void {
   }
 }
 
-export function matchPolicy(policy: RouterPolicy, measured: Registers): PolicyMatch {
+/** The first release and the first entry whose register pairs equal `measured` as exact strings, or null. */
+export function matchPins<R extends { readonly rtmr1: string; readonly rtmr2: string }, E extends { readonly mrtd: string; readonly rtmr0: string }>(
+  pins: { readonly releases: readonly R[]; readonly entries: readonly E[] },
+  measured: Registers,
+): { release: R | null; entry: E | null } {
   const [rtmr0, rtmr1, rtmr2] = measured.rtmrs;
-  const release = policy.releases.find((item) => item.rtmr1 === rtmr1 && item.rtmr2 === rtmr2);
-  if (release === undefined) {
+  return {
+    release: pins.releases.find((item) => item.rtmr1 === rtmr1 && item.rtmr2 === rtmr2) ?? null,
+    entry: pins.entries.find((item) => item.mrtd === measured.mrtd && item.rtmr0 === rtmr0) ?? null,
+  };
+}
+
+export function matchPolicy(policy: RouterPolicy, measured: Registers): PolicyMatch {
+  const { release, entry } = matchPins(policy, measured);
+  if (release === null) {
     throw new VerificationError("policy", "RTMR1 and RTMR2 match no approved release", "release-not-pinned", measured);
   }
-  const entry = policy.entries.find((item) => item.mrtd === measured.mrtd && item.rtmr0 === rtmr0);
-  if (entry === undefined) {
+  if (entry === null) {
     throw new VerificationError("policy", "MRTD and RTMR0 match no approved hardware entry", "hardware-not-pinned", measured);
   }
   return { release: release.tag, entry: entry.name };

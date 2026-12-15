@@ -1,5 +1,5 @@
 import { sealRequest, sealResponse } from "@aptos-labs/inference-sdk/ehbp";
-import { attest, verifyRecording, type ByteRequest, type ByteResponse, type RouterPolicy, type StepEvent } from "@aptos-labs/inference-sdk/react-native";
+import { attest, createByteFetch, matchPins, verifyRecording, type AbortSignalLike, type ByteReader, type RouterPolicy, type StepEvent } from "@aptos-labs/inference-sdk/react-native";
 
 export interface Input {
   origin: string;
@@ -15,13 +15,13 @@ const ascii = (text: string): Uint8Array => Uint8Array.from(text, (char) => char
 const text = (bytes: Uint8Array): string => String.fromCharCode(...bytes);
 const hex = (bytes: Uint8Array): string => Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
 
-function respond(url: string, status: number, headers: [string, string][], chunks: Uint8Array[]): ByteResponse {
+function respond(url: string, status: number, headers: [string, string][], chunks: Uint8Array[]) {
   return {
     status,
-    headers,
+    headers: { forEach: (callback: (value: string, name: string) => void) => headers.forEach(([name, value]) => callback(value, name)) },
     url,
     body: {
-      getReader: () => ({
+      getReader: (): ByteReader => ({
         read: async () => {
           const value = chunks.shift();
           return value === undefined ? { done: true } : { done: false, value };
@@ -42,15 +42,15 @@ export async function run(input: Input) {
   const signal = { aborted: false, addEventListener: () => undefined, removeEventListener: () => undefined };
   const steps: StepEvent[] = [];
   let sealedAsExpected = false;
-  const fetch = async (request: ByteRequest): Promise<ByteResponse> => {
-    if (request.url.includes("/.well-known/tinfoil-attestation")) return respond(request.url, 200, [], [document.subarray(0, 1000), document.subarray(1000)]);
-    if (request.url.endsWith("/.well-known/hpke-keys")) return respond(request.url, 200, [], [keyConfig]);
+  const fetch = createByteFetch<AbortSignalLike>(async (url, init) => {
+    if (url.includes("/.well-known/tinfoil-attestation")) return respond(url, 200, [], [document.subarray(0, 1000), document.subarray(1000)]);
+    if (url.endsWith("/.well-known/hpke-keys")) return respond(url, 200, [], [keyConfig]);
     const expected = sealRequest(publicKey, prompt, ephemeral);
-    sealedAsExpected = hex(expected.body) === hex(request.body!) && request.headers["ehbp-encapsulated-key"] === hex(expected.encapsulatedKey);
+    sealedAsExpected = hex(expected.body) === hex(init.body!) && init.headers["ehbp-encapsulated-key"] === hex(expected.encapsulatedKey);
     const nonce = new Uint8Array(32).fill(9);
     const body = sealResponse(expected.responseSecret, expected.encapsulatedKey, nonce, [ascii("hello "), ascii("hermes")]);
-    return respond(request.url, 200, [["ehbp-response-nonce", hex(nonce)]], Array.from(body, (byte) => Uint8Array.of(byte)));
-  };
+    return respond(url, 200, [["ehbp-response-nonce", hex(nonce)]], Array.from(body, (byte) => Uint8Array.of(byte)));
+  });
   const check = await attest({
     origin: input.origin,
     policy: input.policy,
@@ -66,5 +66,6 @@ export async function run(input: Input) {
   let reply = "";
   for (let next = await reader.read(); !next.done; next = await reader.read()) reply += text(next.value!);
   const verdict = verifyRecording(JSON.parse(JSON.stringify(check.recording)), input.policy);
-  return { ok: true, steps, matched: check.evidence.matched, reply, sealedAsExpected, replayed: verdict.ok };
+  const pinned = matchPins(input.policy, check.evidence);
+  return { ok: true, steps, matched: check.evidence.matched, pinned, reply, sealedAsExpected, replayed: verdict.ok };
 }

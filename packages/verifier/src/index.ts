@@ -2,7 +2,7 @@ import { verifyRouterDocument as verify, verifyRouterSteps as steps, type Pinned
 import type { RouterPolicy } from "./router-policy.js";
 
 export type { PinnedRouterEvidence, RouterEvidence, RouterPolicy, VerificationStep };
-export type { PolicyMatch } from "./router-policy.js";
+export { matchPins, type PolicyMatch } from "./router-policy.js";
 export { VERIFICATION_STEPS } from "./verify.js";
 export { VerificationError, type Registers, type VerificationCategory, type VerificationCode } from "./error.js";
 
