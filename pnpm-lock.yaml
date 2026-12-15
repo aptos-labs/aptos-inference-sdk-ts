@@ -35,7 +35,7 @@ importers:
         version: 5.9.3
       vitest:
         specifier: 5.1.0
-        version: 5.1.0(@types/node@24.10.1)(vite@7.3.7(@types/node@24.10.1)(yaml@2.9.1))
+        version: 5.1.0(@types/node@24.10.1)(vite@7.3.8(@types/node@24.10.1)(yaml@2.9.1))
 
   packages/opencode:
     dependencies:
@@ -54,7 +54,7 @@ importers:
         version: 5.9.3
       vitest:
         specifier: 5.1.0
-        version: 5.1.0(@types/node@24.10.1)(vite@7.3.7(@types/node@24.10.1)(yaml@2.9.1))
+        version: 5.1.0(@types/node@24.10.1)(vite@7.3.8(@types/node@24.10.1)(yaml@2.9.1))
 
   packages/proxy:
     dependencies:
@@ -73,7 +73,7 @@ importers:
         version: 5.9.3
       vitest:
         specifier: 5.1.0
-        version: 5.1.0(@types/node@24.10.1)(vite@7.3.7(@types/node@24.10.1)(yaml@2.9.1))
+        version: 5.1.0(@types/node@24.10.1)(vite@7.3.8(@types/node@24.10.1)(yaml@2.9.1))
 
   packages/sdk:
     dependencies:
@@ -119,7 +119,7 @@ importers:
         version: 5.9.3
       vitest:
         specifier: 5.1.0
-        version: 5.1.0(@types/node@24.10.1)(vite@7.3.7(@types/node@24.10.1)(yaml@2.9.1))
+        version: 5.1.0(@types/node@24.10.1)(vite@7.3.8(@types/node@24.10.1)(yaml@2.9.1))
 
   packages/verifier:
     dependencies:
@@ -141,7 +141,7 @@ importers:
         version: 5.9.3
       vitest:
         specifier: 5.1.0
-        version: 5.1.0(@types/node@24.10.1)(vite@7.3.7(@types/node@24.10.1)(yaml@2.9.1))
+        version: 5.1.0(@types/node@24.10.1)(vite@7.3.8(@types/node@24.10.1)(yaml@2.9.1))
 
 packages:
 
@@ -872,8 +872,8 @@ packages:
     resolution: {integrity: sha512-03KrMbjIFDWQR5RNPrSw3bd1r12JpyFQl9/yxjUbJtqkjmllqC5lFjZh6ujeuJCKr8EOQvRW872Oy/az+nLYxg==}
     engines: {node: '>=20.18.1'}
 
-  vite@7.3.7:
-    resolution: {integrity: sha512-AHEzTORMbi7/7aXp7w7KZ5+DCUdSeLsJz0grY8xHpc9DHdYb0vQu6DqJfm2tOw3gDExNgPgnJTXxM6syYFHaCA==}
+  vite@7.3.8:
+    resolution: {integrity: sha512-3tTi78MAKhVk9h+YZVXMQ8POmneJuE97QUPAWtJghHzhH7BAyiqQOC2KZh1DWOsu/USB2cRXhznPByaabvYXfw==}
     engines: {node: ^20.19.0 || >=22.12.0}
     hasBin: true
     peerDependencies:
@@ -1432,14 +1432,14 @@ snapshots:
 
   '@vercel/oidc@3.2.0': {}
 
-  '@vitest/mocker@5.1.0(vite@7.3.7(@types/node@24.10.1)(yaml@2.9.1))':
+  '@vitest/mocker@5.1.0(vite@7.3.8(@types/node@24.10.1)(yaml@2.9.1))':
     dependencies:
       '@jridgewell/trace-mapping': 0.3.31
       '@vitest/spy': 5.1.0
       estree-walker: 3.0.3
       magic-string: 1.4.5
     optionalDependencies:
-      vite: 7.3.7(@types/node@24.10.1)(yaml@2.9.1)
+      vite: 7.3.8(@types/node@24.10.1)(yaml@2.9.1)
 
   '@vitest/spy@5.1.0': {}
 
@@ -1635,7 +1635,7 @@ snapshots:
 
   undici@7.30.1: {}
 
-  vite@7.3.7(@types/node@24.10.1)(yaml@2.9.1):
+  vite@7.3.8(@types/node@24.10.1)(yaml@2.9.1):
     dependencies:
       esbuild: 0.28.2
       fdir: 6.5.0(picomatch@4.0.7)
@@ -1648,10 +1648,10 @@ snapshots:
       fsevents: 2.3.3
       yaml: 2.9.1
 
-  vitest@5.1.0(@types/node@24.10.1)(vite@7.3.7(@types/node@24.10.1)(yaml@2.9.1)):
+  vitest@5.1.0(@types/node@24.10.1)(vite@7.3.8(@types/node@24.10.1)(yaml@2.9.1)):
     dependencies:
       '@types/chai': 5.2.3
-      '@vitest/mocker': 5.1.0(vite@7.3.7(@types/node@24.10.1)(yaml@2.9.1))
+      '@vitest/mocker': 5.1.0(vite@7.3.8(@types/node@24.10.1)(yaml@2.9.1))
       chai: 6.3.0
       es-module-lexer: 2.3.2
       expect-type: 1.4.0
@@ -1662,7 +1662,7 @@ snapshots:
       tinybench: 6.2.3
       tinyexec: 1.3.1
       tinyglobby: 0.2.17
-      vite: 7.3.7(@types/node@24.10.1)(yaml@2.9.1)
+      vite: 7.3.8(@types/node@24.10.1)(yaml@2.9.1)
       why-is-node-running: 3.2.1
     optionalDependencies:
       '@types/node': 24.10.1
