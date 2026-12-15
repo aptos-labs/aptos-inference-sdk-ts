@@ -29,6 +29,10 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
+    "./browser": {
+      "types": "./dist/browser.d.ts",
+      "default": "./dist/browser.js"
+    },
     "./react-native": {
       "types": "./dist/react-native.d.ts",
       "default": "./dist/react-native.js"
@@ -42,7 +46,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "prepack": "pnpm build",
-    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.portable.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.portable.json && tsc -p tsconfig.browser.json",
     "test": "vitest run",
     "test:hermes": "vitest run --config vitest.hermes.config.ts"
   },

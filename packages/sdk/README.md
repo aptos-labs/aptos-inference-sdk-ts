@@ -2,7 +2,7 @@
 
 `@aptos-labs/inference-sdk` is a TypeScript client for the Aptos confidential inference router. It exposes an OpenAI-compatible API and verifies the router's attestation before sending inference requests. Verification uses a document served by the router, including the Intel collateral required to validate its hardware evidence. Subsequent requests use TLS connections pinned to the attested public key, or encrypt their bodies to the attested HPKE key.
 
-The package is distributed as an ECMAScript module (ESM) and requires Node.js 22 or later. Browser runtimes are not supported. React Native apps use the [`react-native` entry](#react-native) instead.
+The package is distributed as an ECMAScript module (ESM). Its main entry requires Node.js 22 or later and does not run in browsers. Browser apps use the [`browser` entry](#browser), and React Native apps use the [`react-native` entry](#react-native).
 
 ## Installation
 
@@ -259,6 +259,73 @@ Other failures throw `ChannelError`, a `KeyConfigError` with a `code` and a `sta
 After a body read fails, every later read throws the same error, including an error from the underlying reader. Frames that authenticated before the failure are still delivered.
 
 `@aptos-labs/inference-sdk/ehbp` exports the EHBP primitives the channel uses, such as `sealRequest`, `sealResponse`, `acceptRequest`, `openResponse`, and `parseKeyConfig`, for tests and servers.
+
+## Browser
+
+`@aptos-labs/inference-sdk/browser` runs the `attest` of the [`react-native` entry](#react-native) with the page's `fetch`, `crypto.getRandomValues`, and `Date.now`. It needs no Node.js polyfills. Import it through a bundler that reads package `exports`, such as Vite or esbuild.
+
+A page cannot pin a TLS key, so the browser entry has no `tls` transport. It seals every request body to the attested HPKE key, as `transport: "ehbp"` does.
+
+```ts
+import { attest } from "@aptos-labs/inference-sdk/browser";
+
+const check = await attest({
+  origin: "https://router.inference.aptoslabs.com",
+  policy,
+  signal: AbortSignal.timeout(60_000),
+});
+if (!check.ok) throw new Error(`${check.error.step} failed: ${check.error.message}`);
+
+const controller = new AbortController();
+const response = await check.channel.request({
+  path: "/v1/chat/completions",
+  method: "POST",
+  headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+  body: new TextEncoder().encode(
+    JSON.stringify({ model: "glm-5.3", stream: true, messages: [{ role: "user", content: "Hello" }] }),
+  ),
+  signal: controller.signal,
+});
+
+const reader = response.body!.getReader();
+const decoder = new TextDecoder();
+let events = "";
+for (let next = await reader.read(); !next.done; next = await reader.read()) {
+  events += decoder.decode(next.value, { stream: true });
+}
+```
+
+`policy` is a `RouterPolicy`, described under [Options](#options). Fill its registers with the 96-character hexadecimal measurements of the releases and hardware that you accept, and take them from a source you trust. `token` is the bearer token for the router. Read [Bearer tokens](#bearer-tokens) before you give a page one. Call `controller.abort()` to stop the stream.
+
+`attest` takes the [options](#options) of the `react-native` entry except `fetch`, `randomBytes`, and `now`. It resolves to the same [`Check`](#results-and-recordings), and its channel works as described under [Channel](#channel).
+
+- Each fetch uses `redirect: "manual"`, so the browser follows no redirect. When the redirect response passes the CORS check, the browser returns it with status `0`. `attest` then fails with `document-unavailable` or `key-config-unavailable`, and `channel.request` throws the `ChannelError` code `redirect`. A redirect response that fails the CORS check makes `fetch` reject, as described under [CORS](#cors).
+- The browser reports the final URL in normalized form. A final URL that equals the request URL after normalization, such as one without an explicit `:443` or a `/./` segment, counts as the request URL. Any other final URL counts as a redirect.
+- An abort of `signal` cancels the fetch in flight, including its response body. During `attest`, the check fails with `aborted`. Reads after the abort still return the frames that had already authenticated. A read that then reaches the aborted body rejects with the error of the aborted fetch.
+- The channel decrypts the response body as each frame authenticates, so the page reads a streamed completion as the router sends it.
+
+### CORS
+
+A page whose origin differs from `origin` needs CORS headers from `origin`.
+
+- The `GET` requests for `/.well-known/tinfoil-attestation` and `/.well-known/hpke-keys` need `Access-Control-Allow-Origin` for the page origin.
+- A sealed request carries `Ehbp-Encapsulated-Key` and the headers you set, such as `Authorization` and `Content-Type`. The browser first sends a preflight `OPTIONS` request, and its answer must allow `POST` and each of these headers.
+- Each sealed response must list `Ehbp-Response-Nonce` in `Access-Control-Expose-Headers`. Without it, the browser hides the nonce, and `channel.request` throws `ChannelError` as for any sealed request answered without a nonce.
+
+When the browser blocks a request, `fetch` rejects. `attest` then fails with `status: null` and the code of the request that failed, `document-unavailable` or `key-config-unavailable`. `channel.request` rejects with the error of the failed fetch, a `TypeError` in current browsers.
+
+### Bearer tokens
+
+The browser entry never adds `Authorization`. Set it in `headers` on each `channel.request`. Attestation requests carry no token.
+
+Every script on the page can read a token that the page holds, and so can an extension that has access to the page. Do not put a long-lived API key in a page. Instead, pass your own HTTPS origin as `origin`, and run a relay there that adds `Authorization`. The relay forwards `/.well-known/tinfoil-attestation`, `/.well-known/hpke-keys`, and the `/v1/` routes to the router. A relay on the page's origin needs no CORS headers. The relay sees the paths, the headers, and the request sizes. The prompt and the completion stay ciphertext. `attest` accepts only the HPKE key that a verified attestation for its own nonce binds, so the relay cannot substitute a key of its own.
+
+### Trust limits
+
+- The page runs the checks. A script injected into the page, a compromised dependency, or an extension can read a prompt before it is sealed, or skip `attest`.
+- The browser checks the TLS certificate of `origin` against its own trust store. The SDK pins no TLS key, so the attestation binds only the HPKE key.
+- The SDK seals request bodies and authenticates response bodies, and nothing else. The TLS endpoint of `origin` and any relay can read and change paths, headers, status codes, response headers, sizes, and timing.
+- `attest` checks the collateral dates against the device clock.
 
 ## Supported endpoints
 
