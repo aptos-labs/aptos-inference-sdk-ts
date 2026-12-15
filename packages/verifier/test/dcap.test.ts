@@ -152,7 +152,7 @@ describe("CRL revocation", () => {
 
   it("rejects an expired CRL", async () => {
     const { caKeys, ca, caName } = await fixture();
-    const der = await crlDer(caName, caKeys.privateKey, [], new Date(Date.now() - 1000));
+    const der = await crlDer(caName, caKeys.privateKey, [], new Date((now - 1) * 1000));
     expectFailure(() => readCrl(der, ca, now), "CRL has expired");
   });
 
