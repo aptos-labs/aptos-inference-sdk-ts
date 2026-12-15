@@ -12,9 +12,9 @@ pnpm install
 ## Checks
 
 ```bash
+pnpm build
 pnpm typecheck
 pnpm test
-pnpm build
 ```
 
 All three must pass before opening a pull request.
