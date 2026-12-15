@@ -1,5 +1,23 @@
 # @aptos-labs/inference-sdk
 
+## 0.6.0
+
+### Minor Changes
+
+- 01daf19: Add `@aptos-labs/inference-sdk/browser`. Its `attest` runs the attestation and EHBP channel of the `react-native` entry with the page's `fetch`, `crypto.getRandomValues`, and `Date.now`. Each fetch refuses redirects and follows the caller's abort signal, and response bodies decrypt as frames arrive. The entry needs no Node.js polyfills. The README documents the CORS headers it needs, how to handle the bearer token, and what a page cannot protect.
+  
+  The main entry still throws in browsers, and its error now names the browser entry.
+- 586fced: Add `onAttempt` to `channel.request` in the `react-native` and `browser` entries. The SDK calls it once when the fetch settles, before the SDK checks the response. It receives `{ kind: "response", status, backendHost }` or `{ kind: "network-error" }`. `backendHost` is the `Tinfoil-Enclave` response header, or `null`. A request that fails before anything is sent reports nothing. Both entries export the `RequestAttempt` type.
+- 40aaa79: Add `matchPins(pins, measured)`. It returns the first release whose RTMR1 and RTMR2 equal the measured registers, and the first entry whose MRTD and RTMR0 do, each as the caller's own object or `null`. The policy check of `verifyRouterSteps` uses the same comparison. The `react-native` and `browser` entries of the SDK export it.
+  
+  Add `createByteFetch(fetchLike)` to `@aptos-labs/inference-sdk/react-native`. It adapts a `fetch` function, such as the one from `expo/fetch`, to `ByteFetch`. It passes `redirect: "error"` and returns the response URL unchanged.
+- 32570b3: Add `@aptos-labs/inference-sdk/sse`. Its `SseParser` splits server-sent event text into `{ data, event }` events and uses no platform API, so it runs on Node.js, in browsers, and on Hermes. `push` returns the events that a blank line completes. Lines end at CRLF, LF, or CR, also when a CR and its LF arrive in two pieces. `finish` returns the last event of a stream that ended before its blank line.
+
+### Patch Changes
+
+- Updated dependencies [40aaa79]
+  - @aptos-labs/inference-verifier@0.3.0
+
 ## 0.5.0
 
 ### Minor Changes
