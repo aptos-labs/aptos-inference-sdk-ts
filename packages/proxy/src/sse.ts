@@ -1,3 +1,5 @@
+import { SseParser } from "@aptos-labs/inference-sdk/sse";
+
 import type { JsonObject } from "./chat.js";
 
 export interface SseEvent {
@@ -13,29 +15,14 @@ export function formatEvent(event: SseEvent): string {
 export async function* sseData(body: ReadableStream<Uint8Array>): AsyncGenerator<string> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
-  let buffer = "";
-  let data: string[] = [];
+  const parser = new SseParser();
   try {
     for (;;) {
       const { done, value } = await reader.read();
-      buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
-      let newline = buffer.indexOf("\n");
-      while (newline >= 0) {
-        const line = buffer.slice(0, newline).replace(/\r$/, "");
-        buffer = buffer.slice(newline + 1);
-        if (line === "") {
-          if (data.length > 0) yield data.join("\n");
-          data = [];
-        } else if (line.startsWith("data:")) {
-          data.push(line.slice(5).replace(/^ /, ""));
-        }
-        newline = buffer.indexOf("\n");
-      }
       if (done) break;
+      for (const event of parser.push(decoder.decode(value, { stream: true }))) yield event.data;
     }
-    const last = buffer.replace(/\r$/, "");
-    if (last.startsWith("data:")) data.push(last.slice(5).replace(/^ /, ""));
-    if (data.length > 0) yield data.join("\n");
+    for (const event of [...parser.push(decoder.decode()), ...parser.finish()]) yield event.data;
   } finally {
     await reader.cancel().catch(() => undefined);
   }

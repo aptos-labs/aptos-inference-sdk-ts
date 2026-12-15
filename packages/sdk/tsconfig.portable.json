@@ -6,5 +6,5 @@
     "types": []
   },
   "include": [],
-  "files": ["src/react-native.ts", "src/ehbp.ts"]
+  "files": ["src/react-native.ts", "src/ehbp.ts", "src/sse.ts"]
 }

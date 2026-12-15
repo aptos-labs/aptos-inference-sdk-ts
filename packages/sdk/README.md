@@ -328,6 +328,33 @@ Every script on the page can read a token that the page holds, and so can an ext
 - The SDK seals request bodies and authenticates response bodies, and nothing else. The TLS endpoint of `origin` and any relay can read and change paths, headers, status codes, response headers, sizes, and timing.
 - `attest` checks the collateral dates against the device clock.
 
+## Server-sent events
+
+`@aptos-labs/inference-sdk/sse` splits a server-sent event stream, such as a streamed chat completion, into events. `SseParser` takes text and uses no platform API, so it runs on Node.js, in browsers, and on Hermes. Decode the response body with the runtime's `TextDecoder` in streaming mode, and pass each piece of text to `push`.
+
+The [Browser](#browser) example reads the streamed completion into one string. To read it as events, add the following `import` to that example, and replace its code from `const reader` to the end with the rest of the following code. A body has one reader, so do not keep both loops. A `fetch` response works the same way.
+
+```ts
+import { SseParser } from "@aptos-labs/inference-sdk/sse";
+
+const parser = new SseParser();
+const decoder = new TextDecoder();
+const reader = response.body!.getReader();
+for (let next = await reader.read(); !next.done; next = await reader.read()) {
+  for (const { event, data } of parser.push(decoder.decode(next.value, { stream: true }))) {
+    console.log(event, data);
+  }
+}
+```
+
+`push` returns the events that its text completes, in order, as `{ data, event }` objects. A blank line completes an event.
+
+- A line ends at CRLF, LF, or CR. A CR ends its line at once, and an LF that starts the next piece of text belongs to that CR.
+- `data` is the event's `data` lines joined with LF. The parser drops one space after the colon of each field.
+- `event` is the value of the event's last `event` line, or `null` when the event has none.
+- The parser ignores comment lines, which start with a colon, and the `id`, `retry`, and unknown fields. An event without a `data` line is dropped.
+- When a stream ends before the blank line of its last event, the server-sent events standard discards that event, and so does `push`. `finish()` returns the event as though a blank line had followed, and resets the parser. Push the text from the final `decoder.decode()` before you call `finish`.
+
 ## Supported endpoints
 
 The router currently implements the following inference endpoints:
