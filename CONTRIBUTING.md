@@ -19,6 +19,14 @@ pnpm build
 
 All three must pass before opening a pull request.
 
+CI ([`typescript.yml`](.github/workflows/typescript.yml)) runs them on Node 22 and 24, and runs the `@aptos-labs/inference-sdk/react-native` scenario on the [Hermes](https://github.com/meta/hermes) JavaScript engine. To reproduce the Hermes run, download `hermes-cli-darwin.tar.gz` or `hermes-cli-linux.tar.gz` from the [v0.13.0 release](https://github.com/meta/hermes/releases/tag/v0.13.0), then point `HERMES` at its `hermes` binary (the engine, not the Hermes Agent CLI). The run uses the built packages, so build first:
+
+```bash
+mkdir /tmp/hermes && tar -xzf hermes-cli-darwin.tar.gz -C /tmp/hermes
+pnpm build
+HERMES=/tmp/hermes/hermes pnpm --filter @aptos-labs/inference-sdk test:hermes
+```
+
 ## Branch and PR process
 
 1. Create a feature branch from `main`.
