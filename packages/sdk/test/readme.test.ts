@@ -7,12 +7,15 @@ import { describe, expect, it } from "vitest";
 const source = (path: string) => fileURLToPath(new URL(path, import.meta.url));
 
 describe("README", () => {
-  it("has a React Native example that compiles with the DOM library", () => {
+  it.each([
+    ["React Native", "/expo-crypto.d.ts", 'declare module "expo-crypto" { export function getRandomBytes(byteCount: number): Uint8Array; }'],
+    ["Browser", "/token.d.ts", "declare const token: string;"],
+  ])("has a %s example that compiles with the DOM library", (section, name, declaration) => {
     const readme = readFileSync(source("../README.md"), "utf8");
-    const example = /```ts\n([\s\S]*?)```/.exec(readme.slice(readme.indexOf("## React Native")))![1]!;
+    const example = /```ts\n([\s\S]*?)```/.exec(readme.slice(readme.indexOf(`## ${section}`)))![1]!;
     const virtual = new Map([
       ["/example.ts", example],
-      ["/expo-crypto.d.ts", 'declare module "expo-crypto" { export function getRandomBytes(byteCount: number): Uint8Array; }'],
+      [name, declaration],
     ]);
     const options: ts.CompilerOptions = {
       strict: true,
@@ -26,6 +29,7 @@ describe("README", () => {
       lib: ["lib.es2023.d.ts", "lib.dom.d.ts", "lib.dom.iterable.d.ts"],
       types: [],
       paths: {
+        "@aptos-labs/inference-sdk/browser": [source("../src/browser.ts")],
         "@aptos-labs/inference-sdk/react-native": [source("../src/react-native.ts")],
         "@aptos-labs/inference-verifier": [source("../../verifier/src/index.ts")],
       },
