@@ -27,6 +27,13 @@ pnpm build
 HERMES=/tmp/hermes/hermes pnpm --filter @aptos-labs/inference-sdk test:hermes
 ```
 
+[`router-compatibility.yml`](.github/workflows/router-compatibility.yml) checks the live router once a day and when you run it from the **Actions** tab. It is not a pull request check. It builds the SDK and calls `SecureClient.ready()` against the default router, once with the `tls` transport and once with `ehbp`. The check sends no API key and no inference request. A failed run names the transport and the error in an annotation. To run the same check locally:
+
+```bash
+pnpm --filter "@aptos-labs/inference-sdk..." build
+node scripts/router-check.mjs
+```
+
 ## Branch and PR process
 
 1. Create a feature branch from `main`.
