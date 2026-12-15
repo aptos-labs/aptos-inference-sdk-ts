@@ -2,7 +2,7 @@ import { generateKeyPairSync } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:https";
 import { fileURLToPath } from "node:url";
 
-import { Agent, fetch as undiciFetch } from "undici";
+import { Agent, buildConnector, fetch as undiciFetch } from "undici";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { attest, ChannelError } from "../src/browser.js";
@@ -108,6 +108,49 @@ describe("browser entry", () => {
     expect((await reader.read()).done).toBe(true);
     expect(received).toEqual({ authorization: "Bearer page-token", key: Buffer.from(sealed.encapsulatedKey).toString("hex"), sealed: true });
   });
+
+  it("attests and seals through an origin that spells out the default port", async () => {
+    const connect = buildConnector({ ca: tlsCert });
+    const port = new URL(origin).port;
+    const defaultPortAgent = new Agent({ connect: (options, callback) => connect({ ...options, port }, callback) });
+    vi.stubGlobal("fetch", (url: string, init: Parameters<typeof undiciFetch>[1]) => undiciFetch(url, { ...init, dispatcher: defaultPortAgent }));
+    routes.set("/v1/chat/completions", (_request, _body, response) => response.writeHead(200, encrypted).end(reply));
+    const check = await attest({ origin: "https://127.0.0.1:443", policy: input.policy, signal: new AbortController().signal });
+    if (!check.ok) throw new Error(`${check.error.code}: ${check.error.message}`);
+    const response = await check.channel.request({ path: "/v1/chat/completions", method: "POST", headers: {}, body: prompt, signal: new AbortController().signal });
+    const reader = response.body!.getReader();
+    expect(Buffer.from((await reader.read()).value!).toString()).toBe("hello ");
+    expect(Buffer.from((await reader.read()).value!).toString()).toBe("browser");
+  });
+
+  it("keeps a path that fetch normalizes on the attested origin", async () => {
+    routes.set("/v1/models", (_request, _body, response) => response.writeHead(200, { "content-type": "application/json" }).end('{"data":[]}'));
+    const check = await attested();
+    const response = await check.channel.request({ path: "/v1/./models", method: "GET", headers: {}, signal: new AbortController().signal });
+    expect(response.status).toBe(200);
+    expect(Buffer.from((await response.body!.getReader().read()).value!).toString()).toBe('{"data":[]}');
+  });
+
+  it.each([
+    ["another path", (url: string) => url.replace("/v1/models", "/v1/elsewhere")],
+    ["the origin without its port", (url: string) => url.replace(/:\d+\//, "/")],
+  ])("refuses a response whose final URL has %s", async (_case, finalUrl) => {
+    routes.set("/v1/models", (_request, _body, response) => response.writeHead(200).end("{}"));
+    const check = await attested();
+    vi.stubGlobal("fetch", async (url: string, init: Parameters<typeof undiciFetch>[1]) =>
+      Object.defineProperty(await undiciFetch(url, { ...init, dispatcher: agent }), "url", { value: finalUrl(url) }),
+    );
+    const error = await check.channel.request({ path: "/v1/models", method: "GET", headers: {}, signal: new AbortController().signal }).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(ChannelError);
+    expect((error as ChannelError).code).toBe("redirect");
+  });
+
+  it.each(["https://127.0.0.1:443:443", "https://Router.example:443", "http://router.example:443", "https://router.example:0443", "https://router.example:443/"])(
+    "rejects the malformed origin %s",
+    async (malformed) => {
+      await expect(attest({ origin: malformed, policy: input.policy, signal: new AbortController().signal })).rejects.toThrow(TypeError);
+    },
+  );
 
   it("refuses a redirect and sends nothing to its target", async () => {
     const targets: string[] = [];

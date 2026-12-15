@@ -28,7 +28,12 @@ export function attest(options: AttestOptions): Promise<Check<AbortSignal>> {
     ...options,
     fetch: async ({ url, method, headers, body, signal }) => {
       const response = await fetch(url, { method, headers, body: body ?? null, signal, redirect: "manual" });
-      return { status: response.status, headers: [...response.headers], url: response.url, body: response.body };
+      return {
+        status: response.status,
+        headers: [...response.headers],
+        url: response.url === new URL(url).href ? url : response.url,
+        body: response.body,
+      };
     },
     randomBytes: (n) => crypto.getRandomValues(new Uint8Array(n)),
     now: Date.now,
