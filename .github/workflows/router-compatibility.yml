@@ -4,6 +4,9 @@ on:
   schedule:
     - cron: "17 6 * * *"
   workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/router-compatibility.yml"
 
 permissions: {}
 
@@ -32,3 +35,8 @@ jobs:
       - name: Check the router
         timeout-minutes: 2
         run: node scripts/router-check.mjs
+
+      - name: Check the router with the clock 400 days ahead
+        continue-on-error: true
+        timeout-minutes: 2
+        run: node --import 'data:text/javascript,const n=Date.now;Date.now=()=>n()+400*864e5;' scripts/router-check.mjs
