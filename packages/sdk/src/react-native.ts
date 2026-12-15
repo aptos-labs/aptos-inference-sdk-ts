@@ -11,7 +11,7 @@ export {
   type StepEvent,
   type Verdict,
 } from "./attest.js";
-export type { AbortSignalLike, ByteFetch, ByteReader, ByteRequest, ByteResponse, Channel, ChannelRequest } from "./channel.js";
+export type { AbortSignalLike, ByteFetch, ByteReader, ByteRequest, ByteResponse, Channel, ChannelRequest, RequestAttempt } from "./channel.js";
 export { ChannelError, KeyConfigError, SdkError, type ChannelErrorCode } from "./errors.js";
 export type {
   PinnedRouterEvidence as RouterEvidence,

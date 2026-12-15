@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 
 import { openChannel } from "../src/channel.js";
 import { acceptRequest, sealResponse } from "../src/ehbp.js";
-import { ChannelError, type ByteRequest, type ChannelRequest } from "../src/react-native.js";
+import { ChannelError, type ByteRequest, type ChannelRequest, type RequestAttempt } from "../src/react-native.js";
 import { fakeFetch, readBody, respond, split, type FakeResponse, type Handler } from "./byte-fetch.js";
 
 const pair = generateKeyPairSync("x25519");
@@ -125,7 +125,7 @@ describe("channel.request", () => {
     expect(await failure(channel(() => respond("https://evil.example/v1", 200, [], [text("x")])).opened.request(post()))).toMatchObject({ code: "redirect" });
   });
 
-  it("sends nothing for a path off the origin, an EHBP header or an expired channel", async () => {
+  it("sends nothing and reports no attempt for a path off the origin, an EHBP header or an expired channel", async () => {
     const cases: [ChannelRequest, string, () => number][] = [
       [post({ path: "https://evil.example/v1" }), "cross-origin", () => 1_000],
       [post({ path: "//evil.example/v1" }), "cross-origin", () => 1_000],
@@ -135,9 +135,106 @@ describe("channel.request", () => {
     ];
     for (const [request, code, clock] of cases) {
       const { opened, fetch } = channel(encrypted(200, [text("x")]), clock);
-      expect(await failure(opened.request(request))).toMatchObject({ code });
+      const attempts: RequestAttempt[] = [];
+      expect(await failure(opened.request({ ...request, onAttempt: (attempt) => attempts.push(attempt) }))).toMatchObject({ code });
       expect(fetch.requests).toEqual([]);
+      expect(attempts).toEqual([]);
     }
+  });
+
+  it("reports a bodyless response with its status and Tinfoil-Enclave host only, redirects included", async () => {
+    const models = `${origin}/v1/models`;
+    const answer = respond(models, 401, [["set-cookie", "s=1"], ["TINFOIL-ENCLAVE", "enclave-1.router.test"]], [text('{"error":"bad key"}')]);
+    const { opened, fetch } = channel(() => answer);
+    const signal = new AbortController().signal;
+    const attempts: RequestAttempt[] = [];
+    const get: ChannelRequest = { path: "/v1/models", method: "GET", headers: { authorization: "Bearer k" }, signal, onAttempt: (attempt) => attempts.push(attempt) };
+    expect(await opened.request(get)).toBe(answer);
+    expect(attempts).toStrictEqual([{ kind: "response", status: 401, backendHost: "enclave-1.router.test" }]);
+    expect(fetch.requests[0]!.signal).toBe(signal);
+
+    attempts.length = 0;
+    const redirect = respond(models, 302, [["location", "https://evil.example/"]], null);
+    expect(await failure(channel(() => redirect).opened.request(get))).toMatchObject({ code: "redirect", status: 302 });
+    expect(attempts).toStrictEqual([{ kind: "response", status: 302, backendHost: null }]);
+  });
+
+  it("reports a sealed response once, even when the redirect, nonce or frame checks then fail", async () => {
+    const enclave: [string, string] = ["Tinfoil-Enclave", "enclave-2.router.test"];
+    const garbage = (body: Uint8Array) => [Uint8Array.from([0, 0, 0, 17, ...new Uint8Array(17)]), body];
+    const cases: [Handler, string | undefined, RequestAttempt][] = [
+      [encrypted(200, [text("ok")], undefined, [enclave]), undefined, { kind: "response", status: 200, backendHost: "enclave-2.router.test" }],
+      [() => respond(chat, 307, [["location", "https://evil.example/"]], null), "redirect", { kind: "response", status: 307, backendHost: null }],
+      [() => respond(chat, 502, [enclave], [text("bad gateway")]), "unencrypted", { kind: "response", status: 502, backendHost: "enclave-2.router.test" }],
+      [encrypted(200, [text("x")], garbage, [enclave]), "authentication", { kind: "response", status: 200, backendHost: "enclave-2.router.test" }],
+    ];
+    for (const [handler, code, expected] of cases) {
+      const attempts: RequestAttempt[] = [];
+      const sent = channel(handler).opened.request(post({ onAttempt: (attempt) => attempts.push(attempt) }));
+      if (code === undefined) expect(new TextDecoder().decode(await readBody(await sent))).toBe("ok");
+      else expect(await failure(sent)).toMatchObject({ code });
+      expect(attempts).toStrictEqual([expected]);
+    }
+  });
+
+  it("reports a sealed response before its first frame arrives", async () => {
+    let end!: (next: { done: boolean }) => void;
+    const stalled = new Promise<{ done: boolean }>((resolve) => (end = resolve));
+    const handler: Handler = (request) => {
+      const sealed = encrypted(200, [text("x")], undefined, [["tinfoil-enclave", "enclave-3.router.test"]])(request);
+      return { ...sealed, body: { getReader: () => ({ read: () => stalled, cancel: async () => undefined }) } };
+    };
+    let onAttempt!: (attempt: RequestAttempt) => void;
+    const reported = new Promise<RequestAttempt>((resolve) => (onAttempt = resolve));
+    const sent = channel(handler).opened.request(post({ onAttempt }));
+    expect(await reported).toStrictEqual({ kind: "response", status: 200, backendHost: "enclave-3.router.test" });
+    end({ done: true });
+    expect(await failure(sent)).toMatchObject({ code: "truncated", status: 200 });
+  });
+
+  it("reports a failed or aborted fetch as a network error, sends it once and rethrows its error", async () => {
+    const reset = new Error("connection reset");
+    const stop = new Error("stop");
+    const controller = new AbortController();
+    const abortable: Handler = () => new Promise((_, reject) => controller.signal.addEventListener("abort", () => reject(controller.signal.reason)));
+    const failures: [Handler, AbortSignal, () => void, Error][] = [
+      [() => Promise.reject(reset), new AbortController().signal, () => undefined, reset],
+      [abortable, controller.signal, () => controller.abort(stop), stop],
+    ];
+    for (const [handler, signal, interrupt, error] of failures) {
+      const { opened, fetch } = channel(handler);
+      const attempts: RequestAttempt[] = [];
+      const sent = opened.request(post({ signal, onAttempt: (attempt) => attempts.push(attempt) }));
+      interrupt();
+      await expect(sent).rejects.toBe(error);
+      expect(attempts).toStrictEqual([{ kind: "network-error" }]);
+      expect(fetch.requests).toHaveLength(1);
+    }
+  });
+
+  it("rejects at once with the error onAttempt throws, starts cancelling the response and reports no network error", async () => {
+    const thrown = new Error("observer failed");
+    const attempts: RequestAttempt[] = [];
+    const onAttempt = (attempt: RequestAttempt) => {
+      attempts.push(attempt);
+      throw thrown;
+    };
+    let cancels = 0;
+    const handler: Handler = (request) => {
+      const sealed = encrypted(200, [text("x")])(request);
+      const cancel = () => {
+        cancels += 1;
+        return new Promise<void>(() => undefined);
+      };
+      return { ...sealed, body: { getReader: () => ({ read: async () => ({ done: true }), cancel }) } };
+    };
+    await expect(channel(handler).opened.request(post({ onAttempt }))).rejects.toBe(thrown);
+    expect(attempts).toStrictEqual([{ kind: "response", status: 200, backendHost: null }]);
+    expect(cancels).toBe(1);
+
+    attempts.length = 0;
+    await expect(channel(() => Promise.reject(new Error("connection reset"))).opened.request(post({ onAttempt }))).rejects.toBe(thrown);
+    expect(attempts).toStrictEqual([{ kind: "network-error" }]);
   });
 
   it("delivers authenticated frames, then fails a tampered frame and releases nothing after it", async () => {
