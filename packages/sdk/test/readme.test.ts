@@ -9,7 +9,7 @@ const source = (path: string) => fileURLToPath(new URL(path, import.meta.url));
 describe("README", () => {
   it.each([
     ["React Native", "/expo-crypto.d.ts", 'declare module "expo-crypto" { export function getRandomBytes(byteCount: number): Uint8Array; }'],
-    ["Browser", "/token.d.ts", "declare const token: string;"],
+    ["Browser", "/inputs.d.ts", 'declare const policy: import("@aptos-labs/inference-sdk/browser").RouterPolicy;\ndeclare const token: string;'],
   ])("has a %s example that compiles with the DOM library", (section, name, declaration) => {
     const readme = readFileSync(source("../README.md"), "utf8");
     const example = /```ts\n([\s\S]*?)```/.exec(readme.slice(readme.indexOf(`## ${section}`)))![1]!;
