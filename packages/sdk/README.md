@@ -300,6 +300,7 @@ for (let next = await reader.read(); !next.done; next = await reader.read()) {
 `attest` takes the [options](#options) of the `react-native` entry except `fetch`, `randomBytes`, and `now`. It resolves to the same [`Check`](#results-and-recordings), and its channel works as described under [Channel](#channel).
 
 - Each fetch uses `redirect: "manual"`, so the browser follows no redirect. When the redirect response passes the CORS check, the browser returns it with status `0`. `attest` then fails with `document-unavailable` or `key-config-unavailable`, and `channel.request` throws the `ChannelError` code `redirect`. A redirect response that fails the CORS check makes `fetch` reject, as described under [CORS](#cors).
+- The browser reports the final URL in normalized form. A final URL that equals the request URL after normalization, such as one without an explicit `:443` or a `/./` segment, counts as the request URL. Any other final URL counts as a redirect.
 - An abort of `signal` cancels the fetch in flight, including its response body. During `attest`, the check fails with `aborted`. Reads after the abort still return the frames that had already authenticated. A read that then reaches the aborted body rejects with the error of the aborted fetch.
 - The channel decrypts the response body as each frame authenticates, so the page reads a streamed completion as the router sends it.
 
