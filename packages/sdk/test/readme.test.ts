@@ -8,7 +8,14 @@ const source = (path: string) => fileURLToPath(new URL(path, import.meta.url));
 
 describe("README", () => {
   it.each([
-    ["React Native", "/expo-crypto.d.ts", 'declare module "expo-crypto" { export function getRandomBytes(byteCount: number): Uint8Array; }'],
+    [
+      "React Native",
+      "/expo.d.ts",
+      [
+        'declare module "expo-crypto" { export function getRandomBytes(byteCount: number): Uint8Array; }',
+        'declare module "expo/fetch" { export function fetch(input: string, init?: { body?: BodyInit | null; headers?: HeadersInit; method?: string; signal?: AbortSignal | null; redirect?: RequestRedirect }): Promise<Response>; }',
+      ].join("\n"),
+    ],
     ["Browser", "/inputs.d.ts", 'declare const policy: import("@aptos-labs/inference-sdk/browser").RouterPolicy;\ndeclare const token: string;'],
   ])("has a %s example that compiles with the DOM library", (section, name, declaration) => {
     const readme = readFileSync(source("../README.md"), "utf8");

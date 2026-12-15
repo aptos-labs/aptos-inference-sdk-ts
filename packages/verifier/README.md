@@ -67,6 +67,8 @@ A policy only narrows what the verifier accepts:
 
 Registers are 96 lowercase hexadecimal characters. `tag` and `name` are labels. They are not compared to the attested tag or the catalog name, and `PinnedRouterEvidence.matched` returns them as `{ release, entry }`.
 
+`matchPins(pins, measured)` is the comparison the policy uses. `pins` holds `releases` with `rtmr1` and `rtmr2`, and `entries` with `mrtd` and `rtmr0`. `measured` is a `Registers` value, such as the `measured` field of a pin failure. The result is `{ release, entry }`. Each is the first item whose two registers equal `measured`, or `null`. Items are returned as passed, so they keep their other fields. Registers compare as exact strings. A policy that matches no release fails with `release-not-pinned`, even when the hardware also fails to match.
+
 ## Verification policy
 
 The verifier accepts Intel TDX quote version 4 for the router's GPU-less `small_0d_v011` hardware profile. Verification covers:

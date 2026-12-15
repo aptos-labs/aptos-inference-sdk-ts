@@ -19,3 +19,5 @@ export type {
   RouterPolicy,
   VerificationCategory,
 } from "@aptos-labs/inference-verifier";
+export { matchPins } from "@aptos-labs/inference-verifier";
+export { createByteFetch, type FetchLike } from "./fetch.js";

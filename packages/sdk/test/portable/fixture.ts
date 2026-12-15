@@ -34,6 +34,7 @@ export const expected = {
   ok: true,
   steps: ATTEST_STEPS.flatMap((step) => [{ step, status: "running" }, { step, status: "passed" }]),
   matched: { release: "release", entry: "hardware" },
+  pinned: { release: input.policy.releases[0], entry: input.policy.entries[0] },
   reply: "hello hermes",
   sealedAsExpected: true,
   replayed: true,

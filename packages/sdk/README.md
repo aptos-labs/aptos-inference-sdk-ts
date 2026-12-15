@@ -152,13 +152,9 @@ const result = await generateText({
 `@aptos-labs/inference-sdk/react-native` attests the router and opens an EHBP channel without Node.js APIs. It does not use `Buffer`, Web Crypto, `URL`, web streams, or undici, so the app needs no polyfills. The app supplies the network, the random bytes, and the clock. The SDK runs one attestation per call and never retries.
 
 ```ts
-import { attest, type ByteFetch } from "@aptos-labs/inference-sdk/react-native";
+import { attest, createByteFetch } from "@aptos-labs/inference-sdk/react-native";
 import { getRandomBytes } from "expo-crypto";
-
-const byteFetch: ByteFetch<AbortSignal> = async ({ url, method, headers, body, signal }) => {
-  const response = await fetch(url, { method, headers, body: body ?? null, signal, redirect: "manual" });
-  return { status: response.status, headers: [...response.headers], url: response.url, body: response.body };
-};
+import { fetch } from "expo/fetch";
 
 const controller = new AbortController();
 const check = await attest({
@@ -169,7 +165,7 @@ const check = await attest({
     releases: [{ tag: "v0.0.175-aptos.10", rtmr1: "…", rtmr2: "…" }],
     entries: [{ name: "small_0d_v011", mrtd: "…", rtmr0: "…" }],
   },
-  fetch: byteFetch,
+  fetch: createByteFetch(fetch),
   randomBytes: getRandomBytes,
   now: Date.now,
   signal: controller.signal,
@@ -183,7 +179,7 @@ const check = await attest({
 | --- | --- |
 | `origin` | `https://host` or `https://host:port` with a lowercase host. Any other value makes `attest` reject with a `TypeError`. |
 | `policy` | The `RouterPolicy` described below. |
-| `fetch` | Sends one request and returns its status, headers, final URL, and a body with `getReader()`. It must not follow redirects. A response whose `url` differs from the request URL counts as a redirect. The request's `signal` is the signal passed to `attest` or `channel.request`, so `ByteFetch<AbortSignal>` receives an `AbortSignal`. |
+| `fetch` | Sends one request and returns its status, headers, final URL, and a body with `getReader()`. It must not follow redirects. A response whose `url` differs from the request URL counts as a redirect. The request's `signal` is the signal passed to `attest` or `channel.request`, so `ByteFetch<AbortSignal>` receives an `AbortSignal`. [`createByteFetch`](#fetch-adapter) builds one from a `fetch` function. |
 | `randomBytes` | Returns `n` bytes from a cryptographically secure generator. `attest` draws 32 bytes for the nonce. Each sealed request draws 32 bytes for its ephemeral key. |
 | `now` | Milliseconds since the epoch. |
 | `signal` | Abort signal. An abort ends the attestation with the `aborted` code. |
@@ -199,6 +195,13 @@ const check = await attest({
 | `entries` | Accepted `{ name, mrtd, rtmr0 }` pairs. MRTD and RTMR0 must both match one entry. `name` is a label and is not compared to the catalog name. |
 
 Registers are 96 lowercase hexadecimal characters.
+
+### Fetch adapter
+
+`createByteFetch(fetchLike)` returns a `ByteFetch` that calls `fetchLike(url, { method, headers, body, signal, redirect: "error" })`. The `body` key is absent when the request has no body. The response's body must have `getReader()`. `expo/fetch` returns such a body.
+
+- A redirect makes `fetchLike` reject. `attest` then fails with `document-unavailable` or `key-config-unavailable` and `status: null`, and `channel.request` rejects with the error of `fetchLike`.
+- The response's `url` is passed on unchanged. A final URL that `fetchLike` spells differently from the request URL, for example without an explicit `:443`, counts as a redirect.
 
 ### Steps
 
@@ -229,6 +232,8 @@ Registers are 96 lowercase hexadecimal characters.
 | `key-config-mismatch` | The published HPKE key is not the attested key. |
 | `recording-invalid` | `verifyRecording` received data that is not a version 1 recording. |
 | `verification-failed` | Any other check failed. `category` holds the verifier category. |
+
+`matchPins(pins, measured)` applies the policy's comparison to your own lists. `pins` has `releases` with `rtmr1` and `rtmr2`, and `entries` with `mrtd` and `rtmr0`. It returns `{ release, entry }`. Each is the first item whose two registers equal the registers in `measured`, or `null`. The items are your own objects, so they keep any other fields. Registers compare as exact strings. Pass `error.measured` of a `release-not-pinned` or `hardware-not-pinned` failure to find the pair that did match.
 
 Every check also carries `recording`, a JSON-safe record of what arrived: the origin, the nonce, the time, the attestation document and key configuration as base64, and their HTTP statuses. `verifyRecording(recording, policy)` repeats every check offline at the recorded time and returns `{ ok: true, evidence }` or `{ ok: false, error }`. It never returns a channel, so a stored recording cannot stand in for a live attestation.
 
@@ -297,7 +302,7 @@ for (let next = await reader.read(); !next.done; next = await reader.read()) {
 
 `policy` is a `RouterPolicy`, described under [Options](#options). Fill its registers with the 96-character hexadecimal measurements of the releases and hardware that you accept, and take them from a source you trust. `token` is the bearer token for the router. Read [Bearer tokens](#bearer-tokens) before you give a page one. Call `controller.abort()` to stop the stream.
 
-`attest` takes the [options](#options) of the `react-native` entry except `fetch`, `randomBytes`, and `now`. It resolves to the same [`Check`](#results-and-recordings), and its channel works as described under [Channel](#channel).
+`attest` takes the [options](#options) of the `react-native` entry except `fetch`, `randomBytes`, and `now`. It resolves to the same [`Check`](#results-and-recordings), and its channel works as described under [Channel](#channel). The entry also exports [`matchPins`](#results-and-recordings).
 
 - Each fetch uses `redirect: "manual"`, so the browser follows no redirect. When the redirect response passes the CORS check, the browser returns it with status `0`. `attest` then fails with `document-unavailable` or `key-config-unavailable`, and `channel.request` throws the `ChannelError` code `redirect`. A redirect response that fails the CORS check makes `fetch` reject, as described under [CORS](#cors).
 - The browser reports the final URL in normalized form. A final URL that equals the request URL after normalization, such as one without an explicit `:443` or a `/./` segment, counts as the request URL. Any other final URL counts as a redirect.

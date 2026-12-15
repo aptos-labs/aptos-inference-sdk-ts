@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 import {
+  matchPins,
   VERIFICATION_STEPS,
   VerificationError,
   verifyRouterDocument,
@@ -70,6 +71,16 @@ describe("verifyRouterSteps", () => {
     expect(error?.measured).toEqual({ mrtd: evidence.mrtd, rtmrs: evidence.rtmrs });
   });
 
+  it("reports the release first when neither pair matches", () => {
+    const { error } = run(
+      policy({
+        releases: [{ tag: "x", rtmr1: "00".repeat(48), rtmr2: "00".repeat(48) }],
+        entries: [{ name: "y", mrtd: "00".repeat(48), rtmr0: "00".repeat(48) }],
+      }),
+    );
+    expect(error?.code).toBe("release-not-pinned");
+  });
+
   it("rejects hardware whose MRTD matches but RTMR0 does not", () => {
     const { steps, error } = run(policy({ entries: [{ name: "x", mrtd: evidence.mrtd, rtmr0: "00".repeat(48) }] }));
     expect(steps.at(-1)).toBe("measurements");
@@ -106,5 +117,45 @@ describe("verifyRouterSteps", () => {
       for (let next = generator.next(); next.done !== true; next = generator.next()) seen.push(next.value);
     }).toThrow(VerificationError);
     expect(seen.at(-1)).toBe("signatures");
+  });
+});
+
+describe("matchPins", () => {
+  const measured = { mrtd: "a0".repeat(48), rtmrs: ["b0".repeat(48), "b1".repeat(48), "b2".repeat(48), "00".repeat(48)] as [string, string, string, string] };
+  const release = { tag: "current", rtmr1: "b1".repeat(48), rtmr2: "b2".repeat(48), notes: "kept" };
+  const entry = { name: "board", mrtd: "a0".repeat(48), rtmr0: "b0".repeat(48), catalog: "v1" };
+
+  it("returns the first matching release and entry as the caller's own objects", () => {
+    const later = { ...release, tag: "later" };
+    const matched = matchPins({ releases: [{ ...release, rtmr2: "ff".repeat(48) }, release, later], entries: [entry] }, measured);
+    expect(matched.release).toBe(release);
+    expect(matched.entry).toBe(entry);
+  });
+
+  it("matches neither pair from registers split across two items", () => {
+    const matched = matchPins(
+      {
+        releases: [
+          { tag: "one", rtmr1: release.rtmr1, rtmr2: "ff".repeat(48) },
+          { tag: "two", rtmr1: "ff".repeat(48), rtmr2: release.rtmr2 },
+        ],
+        entries: [
+          { name: "one", mrtd: entry.mrtd, rtmr0: "ff".repeat(48) },
+          { name: "two", mrtd: "ff".repeat(48), rtmr0: entry.rtmr0 },
+        ],
+      },
+      measured,
+    );
+    expect(matched).toEqual({ release: null, entry: null });
+  });
+
+  it("compares registers as exact strings", () => {
+    const matched = matchPins({ releases: [{ ...release, rtmr1: release.rtmr1.toUpperCase() }], entries: [{ ...entry, mrtd: entry.mrtd.toUpperCase() }] }, measured);
+    expect(matched).toEqual({ release: null, entry: null });
+  });
+
+  it("matches the release and the entry independently", () => {
+    expect(matchPins({ releases: [], entries: [entry] }, measured)).toEqual({ release: null, entry });
+    expect(matchPins({ releases: [release], entries: [] }, measured)).toEqual({ release, entry: null });
   });
 });

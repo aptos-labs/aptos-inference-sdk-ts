@@ -1,4 +1,5 @@
 import { attest as attestWith, type AttestOptions as PortableAttestOptions, type Check } from "./attest.js";
+import { adaptFetch } from "./fetch.js";
 
 export {
   ATTEST_STEPS,
@@ -19,6 +20,7 @@ export type {
   RouterPolicy,
   VerificationCategory,
 } from "@aptos-labs/inference-verifier";
+export { matchPins } from "@aptos-labs/inference-verifier";
 
 export type AttestOptions = Omit<PortableAttestOptions<AbortSignal>, "fetch" | "randomBytes" | "now">;
 
@@ -26,15 +28,7 @@ export type AttestOptions = Omit<PortableAttestOptions<AbortSignal>, "fetch" | "
 export function attest(options: AttestOptions): Promise<Check<AbortSignal>> {
   return attestWith({
     ...options,
-    fetch: async ({ url, method, headers, body, signal }) => {
-      const response = await fetch(url, { method, headers, body: body ?? null, signal, redirect: "manual" });
-      return {
-        status: response.status,
-        headers: [...response.headers],
-        url: response.url === new URL(url).href ? url : response.url,
-        body: response.body,
-      };
-    },
+    fetch: adaptFetch((url, init) => fetch(url, init), "manual", (requested, final) => (final === new URL(requested).href ? requested : final)),
     randomBytes: (n) => crypto.getRandomValues(new Uint8Array(n)),
     now: Date.now,
   });
