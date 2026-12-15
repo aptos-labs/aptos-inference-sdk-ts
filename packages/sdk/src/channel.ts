@@ -148,7 +148,7 @@ async function attempt<Signal extends AbortSignalLike>(
   try {
     observe({ kind: "response", status: response.status, backendHost });
   } catch (error) {
-    await discard(response);
+    void discard(response).catch(() => undefined);
     throw error;
   }
   return response;

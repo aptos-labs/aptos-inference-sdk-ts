@@ -241,7 +241,7 @@ Every check also carries `recording`, a JSON-safe record of what arrived: the or
 - The caller sets `Authorization`. The SDK never resends a request.
 - `channel.expiresAt` is the earlier of the collateral expiry and one hour after the attestation started, in milliseconds.
 - Errors that `fetch` or the body reader throw reach the caller unchanged.
-- If you set `onAttempt`, the SDK calls it once when `fetch` settles, before the SDK checks the response. A response gives `{ kind: "response", status, backendHost }`. `backendHost` is the value of the `Tinfoil-Enclave` response header, with the name matched in any case, or `null` when the response has no such header. A rejected `fetch`, an abort included, gives `{ kind: "network-error" }`. A request that fails before anything is sent reports nothing. If `onAttempt` throws, `request` rejects with that error, and the SDK cancels the response body.
+- If you set `onAttempt`, the SDK calls it once when `fetch` settles, before the SDK checks the response. A response gives `{ kind: "response", status, backendHost }`. `backendHost` is the value of the `Tinfoil-Enclave` response header, with the name matched in any case, or `null` when the response has no such header. A rejected `fetch`, an abort included, gives `{ kind: "network-error" }`. A request that fails before anything is sent reports nothing. If `onAttempt` throws, `request` rejects with that error at once. The SDK starts to cancel the response body and does not wait for the cancel to finish.
 
 Other failures throw `ChannelError`, a `KeyConfigError` with a `code` and a `status`. `status` is the status of the response the failure came from, or `null` when nothing was sent:
 

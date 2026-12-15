@@ -212,18 +212,25 @@ describe("channel.request", () => {
     }
   });
 
-  it("rejects with the error onAttempt throws, cancels the response and reports no network error", async () => {
+  it("rejects at once with the error onAttempt throws, starts cancelling the response and reports no network error", async () => {
     const thrown = new Error("observer failed");
     const attempts: RequestAttempt[] = [];
     const onAttempt = (attempt: RequestAttempt) => {
       attempts.push(attempt);
       throw thrown;
     };
-    const handler = encrypted(200, [text("x")]);
-    let source: FakeResponse | undefined;
-    await expect(channel((request) => (source = handler(request) as FakeResponse)).opened.request(post({ onAttempt }))).rejects.toBe(thrown);
+    let cancels = 0;
+    const handler: Handler = (request) => {
+      const sealed = encrypted(200, [text("x")])(request);
+      const cancel = () => {
+        cancels += 1;
+        return new Promise<void>(() => undefined);
+      };
+      return { ...sealed, body: { getReader: () => ({ read: async () => ({ done: true }), cancel }) } };
+    };
+    await expect(channel(handler).opened.request(post({ onAttempt }))).rejects.toBe(thrown);
     expect(attempts).toStrictEqual([{ kind: "response", status: 200, backendHost: null }]);
-    expect(source!.settled()).toBe(true);
+    expect(cancels).toBe(1);
 
     attempts.length = 0;
     await expect(channel(() => Promise.reject(new Error("connection reset"))).opened.request(post({ onAttempt }))).rejects.toBe(thrown);
