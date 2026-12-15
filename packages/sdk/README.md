@@ -306,11 +306,11 @@ for (let next = await reader.read(); !next.done; next = await reader.read()) {
 
 - Each fetch uses `redirect: "manual"`, so the browser follows no redirect. A redirect fails `attest` with `document-unavailable` or `key-config-unavailable`, and fails `channel.request` with the `ChannelError` code `redirect`. The browser hides the redirect response, so `status` is `0`.
 - An abort of `signal` cancels the fetch in flight. During `attest`, the check fails with `aborted`. During a body read, the next read rejects with the browser's `AbortError`, and the browser closes the connection.
-- The channel decrypts the response body as each frame authenticates, so a streamed completion arrives event by event.
+- The channel decrypts the response body as each frame authenticates, so the page reads a streamed completion as the router sends it.
 
 ### CORS
 
-A page on another origin than `origin` needs CORS headers from `origin`. The Aptos router sends them for any page origin.
+A page whose origin differs from `origin` needs CORS headers from `origin`. The Aptos router sends them for any page origin.
 
 - The `GET` requests for `/.well-known/tinfoil-attestation` and `/.well-known/hpke-keys` need `Access-Control-Allow-Origin` for the page origin.
 - A sealed request carries `Ehbp-Encapsulated-Key` and the headers you set, such as `Authorization` and `Content-Type`. The browser first sends a preflight `OPTIONS` request, and its answer must allow `POST` and each of these headers.
@@ -328,7 +328,7 @@ Every script on the page can read a token that the page holds, and so can an ext
 
 - The page runs the checks. A script injected into the page, a compromised dependency, or an extension can read a prompt before it is sealed, or skip `attest`.
 - The browser checks the TLS certificate of `origin` against its own trust store. The SDK pins no TLS key, so the attestation binds only the HPKE key.
-- The SDK seals and authenticates bodies only. The TLS endpoint of `origin` and any relay can read and change paths, headers, status codes, response headers, sizes, and timing.
+- The SDK seals and authenticates only the bodies. The TLS endpoint of `origin` and any relay can read and change paths, headers, status codes, response headers, sizes, and timing.
 - `attest` checks the collateral dates against the device clock.
 
 ## Supported endpoints
